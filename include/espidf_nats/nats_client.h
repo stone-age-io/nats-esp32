@@ -245,7 +245,7 @@ class NATS {
         char js_api[64] = "$JS.API";     // see set_jetstream_domain()
         char inbox_prefix[64] = NATS_INBOX_PREFIX;  // ends with a dot; see set_inbox_prefix()
         bool awaiting_connect_pong = false;  // CONNECT and PING sent, no PONG yet
-        bool draining;
+        bool has_connected = false;  // once true, each connect is a reconnection
         size_t server_max_payload;        // Max payload size from server INFO (Issue #58, #77)
         SemaphoreHandle_t mutex;          // Protects data structures (subs, pending_messages)
         SemaphoreHandle_t io_mutex;       // Protects TLS/socket I/O operations
@@ -394,7 +394,6 @@ class NATS {
                 memset(server_nonce, 0, sizeof(server_nonce));
                 memset(&metrics, 0, sizeof(nats_connection_metrics_t));
                 last_error_code = (last_error_code == NATS_ERR_INVALID_ARG) ? NATS_ERR_INVALID_ARG : NATS_ERR_NONE;
-                draining = false;
                 server_max_payload = NATS_MAX_PAYLOAD_SIZE;  // Default, updated by INFO
                 mutex = xSemaphoreCreateRecursiveMutex();
                 io_mutex = xSemaphoreCreateRecursiveMutex();
@@ -519,7 +518,6 @@ class NATS {
                 memset(server_nonce, 0, sizeof(server_nonce));
                 memset(&metrics, 0, sizeof(nats_connection_metrics_t));
                 last_error_code = NATS_ERR_NONE;
-                draining = false;
                 server_max_payload = NATS_MAX_PAYLOAD_SIZE;  // Default, updated by INFO
                 mutex = xSemaphoreCreateRecursiveMutex();
                 io_mutex = xSemaphoreCreateRecursiveMutex();
@@ -2682,9 +2680,8 @@ class NATS {
                     }
 
                     if (connected) {
-                        if (metrics.reconnections > 0) {
-                            metrics.reconnections++;
-                        }
+                        if (has_connected) metrics.reconnections++;
+                        has_connected = true;
                         return true;
                     } else {
                         ESP_LOGE(tag, "NATS handshake timeout via transport");
@@ -2849,9 +2846,8 @@ class NATS {
                     }
 
                     if (connected) {
-                        if (metrics.reconnections > 0) {
-                            metrics.reconnections++;
-                        }
+                        if (has_connected) metrics.reconnections++;
+                        has_connected = true;
                         return true;
                     } else {
                         ESP_LOGE(tag, "NATS handshake timeout");
@@ -3589,31 +3585,6 @@ class NATS {
 
             // Timeout
             return false;
-        }
-
-        void drain(unsigned long timeout_ms = 5000) {
-            if (!connected) return;
-
-            draining = true;
-
-            // Unsubscribe from all subscriptions
-            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            for (size_t i = 0; i < subs.size(); i++) {
-                if (subs[i] != NULL) {
-                    send_fmt("UNSUB %d", i);
-                    delete subs[i];  // Fix: Use delete for objects created with new
-                    subs[i] = NULL;
-                    free_sids.push(i);
-                }
-            }
-            xSemaphoreGiveRecursive(mutex);
-
-            // Flush to ensure all unsubscribes are sent
-            flush(timeout_ms);
-
-            // Disconnect
-            disconnect();
-            draining = false;
         }
 
         // Calls the timeout callback of each request that has waited too long,

@@ -38,7 +38,7 @@ release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 | No responders (status 503) | Tested | `TestNoResponders` |
 | Services (`NATSService`): `$SRV` PING, INFO, STATS; endpoints, groups, metadata, error replies | Tested, read with nats.go `micro` | `TestService` |
 | Blocking request: reply, timeout, no responders; refused from a callback | Tested | `TestBlockingRequest` |
-| Request timeout (async, `request_with_timeout`) | Unverified | |
+| Request timeout (async, `request_with_timeout`) | Tested | `TestBlockingRequest` (the blocking request is built on it), `TestJetStreamFetch` |
 | Own inbox prefix (`set_inbox_prefix`), so a device can be allowed only its own replies | Tested | `TestInboxPrefix` |
 | Receiving headers (HMSG) | Tested, status line only; `NATSHeaders::get` unit tested | `TestNoResponders`, `tests/host/test_headers.cpp` |
 | Publishing headers (HPUB) with `NATSHeaders` | Tested | `TestPublishHeaders` |
@@ -47,27 +47,26 @@ release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 | Mutual TLS | Tested | `TestMTLS` |
 | Refusing an untrusted server, by CA or certificate bundle | Tested | `TestUntrustedServerRefused` |
 | Certificate bundle accepting a public CA | Unverified | |
-| TLS 1.2; TLS on mbedTLS 4.x (ESP-IDF 6.0) | Unverified | upstream reports ESP32-C6 on ESP-IDF 6.0, TLS 1.2 and 1.3 |
+| TLS 1.2; TLS 1.3 on mbedTLS 3.x (ESP-IDF 5.5) and 4.x (ESP-IDF 6.0) | Tested | `TestTLS12`; every TLS scenario runs on both ESP-IDF lines |
 | No socket left open after a refused or cut connect | Tested | `TestUntrustedServerRefused`, `TestBadPasswordRefused`, `TestTLSHandshakeCut` |
 | Disconnect reason: closed, authentication, network, stale | Tested | `TestDisconnectReasons`, `TestStaleConnection` |
 | A dead link noticed by PING (`set_ping_interval`), then reconnect with subscriptions restored | Tested | `TestStaleConnection` |
 | Reconnect after the server restarts, subscriptions restored | Tested | `TestServerRestart` |
 | Reconnect backoff with full jitter | Unit tested | `test_backoff_*` |
-| Multiple servers with failover | Unverified | |
-| DNS hostnames | Unverified | |
+| Multiple servers with failover | Tested | `TestFailover` |
+| DNS hostnames; TLS checks the certificate against the name | Tested | `TestDNSHostname` |
 | The client runs its own task: reads, PINGs, reconnects and callbacks, while the application publishes from another | Tested | every scenario: the puppet never drives the client |
 | `.creds` file (JWT and NKey seed), signed on the device | Tested | `TestCredsFile`, `tests/host/test_nkeys.cpp` |
 | NKey seed alone; an unknown seed refused | Tested | `TestNKeySeed` |
 | Revoked user: auth disconnect, credential replaced with `set_creds`, reconnect | Tested | `TestCredentialReplaced` |
-| Token authentication | Unverified | |
+| Token authentication | Tested | `TestToken` |
 | WebSocket (`ws://`, `wss://`), reconnect after a server restart | Tested | `TestWebSocket`, `TestWebSocketTLS` |
 | JetStream domain (`set_jetstream_domain`) for KV and JetStream API requests | Tested | `TestJetStreamDomain` |
-| JetStream publish with ack, deduplication | Unverified; ack parser unit tested | `test_pub_ack_*` |
-| JetStream fetch, ack, nak, delayed ack | Unverified | |
-| Key-Value get, put, delete, watch | Unverified | |
+| JetStream publish with ack, deduplication | Tested | `TestJetStreamPublish`, `test_pub_ack_*` |
+| JetStream fetch, ack, nak, nak with a delay | Tested | `TestJetStreamFetch` |
+| Key-Value get, put, delete, watch | Tested | `TestJetStreamDomain` (get), `TestKeyValue` |
 | Offline message buffering, replayed on reconnect | Tested | `TestServerRestart` |
-| Drain | Unverified | |
-| Connection metrics, `last_error()` | Unverified | |
+| Connection metrics: the reconnection count (`get_metrics`) | Tested | `TestServerRestart`, `TestWebSocket` |
 | Callbacks as `std::function` (lambdas that capture, member functions) | Tested, free functions; member function builds | every scenario; `example/` |
 | Builds on ESP-IDF 5.5 and 6.0 for ESP32, ESP32-C3, ESP32-S3, ESP32-C6 | Tested | the `build` CI job |
 
@@ -815,16 +814,14 @@ if (nats.flush(5000)) {
 }
 ```
 
-### Graceful Shutdown with Drain
+### Closing the connection
 
-Properly close the connection by unsubscribing and flushing:
+To close without losing what was just published (before deep sleep, say),
+flush, then disconnect:
 
 ```c
-// Drain will:
-// 1. Unsubscribe from all subscriptions
-// 2. Flush pending messages
-// 3. Close the connection
-nats.drain(5000);  // 5 second timeout
+nats.flush(5000);   // the server has everything sent so far
+nats.disconnect();  // stays closed: no reconnect
 ```
 
 ### Exponential Backoff Reconnect

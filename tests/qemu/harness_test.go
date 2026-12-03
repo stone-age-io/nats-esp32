@@ -351,6 +351,77 @@ func startWSServer(t *testing.T, p *pki) *testServer {
 	return s
 }
 
+// freePort is a TCP port nothing listens on, for a server started later.
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// ---------- DNS ----------
+
+// startDNS answers A queries for one name with the host as the device sees
+// it, and nothing else. The device reaches it at hostFromDevice:53, which is
+// why it needs port 53, and so root (the CI container is root).
+func startDNS(t *testing.T, name string) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:53")
+	if err != nil {
+		t.Skipf("DNS scenario needs UDP port 53 (root): %v", err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	ip := net.ParseIP(hostFromDevice).To4()
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if r := dnsAnswer(buf[:n], name, ip); r != nil {
+				_, _ = pc.WriteTo(r, addr)
+			}
+		}
+	}()
+}
+
+// dnsAnswer is the response to one query: the address for an A query for
+// name, otherwise no answer (NXDOMAIN for another name).
+func dnsAnswer(q []byte, name string, ip net.IP) []byte {
+	if len(q) < 12 {
+		return nil
+	}
+	var labels []string
+	i := 12
+	for i < len(q) && q[i] != 0 {
+		l := int(q[i])
+		if i+1+l > len(q) {
+			return nil
+		}
+		labels = append(labels, string(q[i+1:i+1+l]))
+		i += 1 + l
+	}
+	if i+5 > len(q) {
+		return nil
+	}
+	qtype := int(q[i+1])<<8 | int(q[i+2])
+	question := q[12 : i+5]
+	r := append([]byte{q[0], q[1], 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0}, question...)
+	switch {
+	case !strings.EqualFold(strings.Join(labels, "."), name):
+		r[3] |= 3 // NXDOMAIN
+	case qtype == 1:
+		r[7] = 1
+		r = append(r, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4)
+		r = append(r, ip...)
+	}
+	return r
+}
+
 // ---------- device ----------
 
 type device struct {

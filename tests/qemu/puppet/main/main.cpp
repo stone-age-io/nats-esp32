@@ -10,6 +10,8 @@
 //           [bundle=1] [insecure=1] [ping=<ms>] [inbox=<prefix>] [domain=<js domain>]
 //           [creds=<b64 .creds file>] [seed=<b64 nkey seed>]
 //           [ws=1]   (WebSocket, path /nats; with ca= or insecure=1, wss)
+//           [token=<b64>] [alt=<port>] (a second server, same host: failover)
+//           [dns=<ip>]   (the resolver for a hostname in <host>)
 //   disconnect                          (stays closed: no reconnect)
 //   setcreds <b64 .creds file>          replace the credential while running
 //   kvget <bucket> <key> <timeout ms>   -> @ok, then a reply, noresponders or timeout event
@@ -23,6 +25,14 @@
 //   subreq <subject> <request subject>  on each message, a blocking request from
 //                                       the callback -> @event subreq <error name>
 //   flush                               (PING/PONG with the server)
+//   metrics                             -> @ok sent=<n> received=<n> reconnections=<n>
+//   jspub <subject> <b64 data> <msg id or ->  -> @ok, then a reply (the ack) or timeout event
+//   fetch <stream> <consumer> <batch> <timeout ms>  -> @ok, then a msg event each
+//   ack|nak <ack subject>               (a fetched message's reply subject)
+//   nakdelay <ack subject> <ms>
+//   kvput <bucket> <key> <b64 value>    -> @ok, then a reply (the ack) or timeout event
+//   kvdel <bucket> <key>                -> @ok, then a reply (the ack) or timeout event
+//   kvwatch <bucket> <key pattern>      -> @ok <sid>, then a msg event per change
 //   stat                                -> @ok heap_free=<n> sockets=<n>
 //
 // Replies (lines starting with @, everything else is log output):
@@ -76,6 +86,7 @@ static char* opt_key = NULL;
 static char* opt_name = NULL;
 static char* opt_creds = NULL;
 static char* opt_seed = NULL;
+static char* opt_token = NULL;
 
 // ---------- output ----------
 
@@ -193,6 +204,7 @@ static void cmd_connect(char* args) {
     nats_tls_config_t tls = {};
     bool use_tls = false;
     bool use_ws = false;
+    int alt_port = 0;
     unsigned long ping_ms = 0;
     const char* inbox = NULL;  // points into args, used before this returns
     const char* domain = NULL;
@@ -226,6 +238,14 @@ static void cmd_connect(char* args) {
         else if (strcmp(k, "creds") == 0) replace(&opt_creds, unb64(v));
         else if (strcmp(k, "seed") == 0) replace(&opt_seed, unb64(v));
         else if (strcmp(k, "ws") == 0) use_ws = true;
+        else if (strcmp(k, "token") == 0) replace(&opt_token, unb64(v));
+        else if (strcmp(k, "alt") == 0) alt_port = atoi(v);
+        else if (strcmp(k, "dns") == 0) {
+            esp_netif_dns_info_t dns = {};
+            dns.ip.type = ESP_IPADDR_TYPE_V4;
+            dns.ip.u_addr.ip4.addr = esp_ip4addr_aton(v);
+            esp_netif_set_dns_info(get_example_netif(), ESP_NETIF_DNS_MAIN, &dns);
+        }
         else {
             out("@err unknown option %s", k);
             return;
@@ -250,6 +270,12 @@ static void cmd_connect(char* args) {
     }
     if (use_ws) {
         nats = NATS::create_websocket(opt_host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL, "/nats");
+    } else if (alt_port != 0) {
+        nats_server_t list[] = {
+            {opt_host, atoi(port), NATS_TRANSPORT_TCP, NULL},
+            {opt_host, alt_port, NATS_TRANSPORT_TCP, NULL},
+        };
+        nats = new NATS(list, 2, opt_user, opt_pass, use_tls ? &tls : NULL);
     } else {
         nats = new NATS(opt_host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL);
     }
@@ -271,6 +297,13 @@ static void cmd_connect(char* args) {
         a.nkey_seed = opt_seed;
         nats->set_auth(&a);
     }
+    if (opt_token != NULL) {
+        nats_auth_config_t a = {};
+        a.method = NATS_AUTH_TOKEN;
+        a.token = opt_token;
+        nats->set_auth(&a);
+    }
+    replace(&opt_token, NULL);
     replace(&opt_creds, NULL);
     replace(&opt_seed, NULL);
     nats->on_connect = on_connect;
@@ -383,6 +416,76 @@ static void cmd_kvget(char* args) {
     else out("@ok");
 }
 
+static void cmd_jspub(char* args) {
+    char* subject = strtok(args, " ");
+    char* data64 = strtok(NULL, " ");
+    char* id = strtok(NULL, " ");
+    if (nats == NULL || subject == NULL || data64 == NULL || id == NULL) { out("@err usage"); return; }
+    char* data = unb64(data64);
+    if (data == NULL) { out("@err base64"); return; }
+    int sid = nats->jetstream_publish(subject, data, on_reply, on_timeout, 5000, strcmp(id, "-") == 0 ? NULL : id);
+    free(data);
+    if (sid < 0) out("@err jspub %s", nats->last_error_string());
+    else out("@ok");
+}
+
+static void cmd_fetch(char* args) {
+    char* stream = strtok(args, " ");
+    char* consumer = strtok(NULL, " ");
+    char* batch = strtok(NULL, " ");
+    char* timeout = strtok(NULL, " ");
+    if (nats == NULL || stream == NULL || consumer == NULL || batch == NULL || timeout == NULL) { out("@err usage"); return; }
+    unsigned long ms = strtoul(timeout, NULL, 10);
+    jetstream_fetch_request_t req = {};
+    req.batch = atoi(batch);
+    req.expires = (int64_t)ms * 1000000LL;  // the server ends the pull when the client gives up
+    if (nats->jetstream_fetch(stream, consumer, &req, on_msg, on_timeout, ms) < 0) out("@err fetch %s", nats->last_error_string());
+    else out("@ok");
+}
+
+static void cmd_kvput(char* args) {
+    char* bucket = strtok(args, " ");
+    char* key = strtok(NULL, " ");
+    char* value64 = strtok(NULL, " ");
+    if (nats == NULL || bucket == NULL || key == NULL || value64 == NULL) { out("@err usage"); return; }
+    char* value = unb64(value64);
+    if (value == NULL) { out("@err base64"); return; }
+    int sid = nats->kv_put(bucket, key, value, on_reply, on_timeout, 5000);
+    free(value);
+    if (sid < 0) out("@err kvput %s", nats->last_error_string());
+    else out("@ok");
+}
+
+static void cmd_kvdel(char* args) {
+    char* bucket = strtok(args, " ");
+    char* key = strtok(NULL, " ");
+    if (nats == NULL || bucket == NULL || key == NULL) { out("@err usage"); return; }
+    if (nats->kv_delete(bucket, key, on_reply, on_timeout, 5000) < 0) out("@err kvdel %s", nats->last_error_string());
+    else out("@ok");
+}
+
+static void cmd_kvwatch(char* args) {
+    char* bucket = strtok(args, " ");
+    char* pattern = strtok(NULL, " ");
+    if (nats == NULL || bucket == NULL || pattern == NULL) { out("@err usage"); return; }
+    int sid = nats->kv_watch(bucket, pattern, on_msg);
+    if (sid < 0) out("@err kvwatch %s", nats->last_error_string());
+    else out("@ok %d", sid);
+}
+
+static void cmd_ack(const char* kind, char* args) {
+    char* subject = strtok(args, " ");
+    if (nats == NULL || subject == NULL) { out("@err usage"); return; }
+    if (strcmp(kind, "ack") == 0) nats->jetstream_ack(subject);
+    else if (strcmp(kind, "nak") == 0) nats->jetstream_nak(subject);
+    else {
+        char* ms = strtok(NULL, " ");
+        if (ms == NULL) { out("@err usage"); return; }
+        nats->jetstream_ack_delay(subject, strtoul(ms, NULL, 10));
+    }
+    out("@ok");
+}
+
 static void cmd_service(char* args) {
     char* name = strtok(args, " ");
     char* version = strtok(NULL, " ");
@@ -440,6 +543,18 @@ static void handle(char* line) {
     else if (strcmp(line, "service") == 0) cmd_service(args);
     else if (strcmp(line, "setcreds") == 0) cmd_setcreds(args);
     else if (strcmp(line, "subreq") == 0) cmd_subreq(args);
+    else if (strcmp(line, "jspub") == 0) cmd_jspub(args);
+    else if (strcmp(line, "fetch") == 0) cmd_fetch(args);
+    else if (strcmp(line, "ack") == 0 || strcmp(line, "nak") == 0 || strcmp(line, "nakdelay") == 0) cmd_ack(line, args);
+    else if (strcmp(line, "kvput") == 0) cmd_kvput(args);
+    else if (strcmp(line, "kvdel") == 0) cmd_kvdel(args);
+    else if (strcmp(line, "kvwatch") == 0) cmd_kvwatch(args);
+    else if (strcmp(line, "metrics") == 0) {
+        if (nats == NULL) { out("@err usage"); return; }
+        nats_connection_metrics_t m = nats->get_metrics();
+        out("@ok sent=%llu received=%llu reconnections=%u",
+            (unsigned long long)m.msgs_sent, (unsigned long long)m.msgs_received, (unsigned)m.reconnections);
+    }
     else if (strcmp(line, "stat") == 0) {
         out("@ok heap_free=%u sockets=%d", (unsigned)esp_get_free_heap_size(), open_sockets());
     }

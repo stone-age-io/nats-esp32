@@ -4,7 +4,10 @@ package qemu_test
 // its "done when" belongs to.
 
 import (
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -640,6 +643,9 @@ func serverRestart(t *testing.T, s *testServer, d *device) {
 		}
 	}
 	want("while down")
+	if r := d.must("metrics"); !strings.Contains(r, " reconnections=1") {
+		t.Fatalf("one reconnection, got: %s", r)
+	}
 
 	peer := s.peer(t)
 	if err := peer.Publish("restart.test", []byte("after restart")); err != nil {
@@ -676,4 +682,236 @@ func TestWebSocketTLS(t *testing.T) {
 	}
 	d.must(wsConnectArgs(s, tlsOpts(p)...))
 	pubSubRequest(t, d, peer)
+}
+
+// startJetStream is startServer with JetStream, and a Go peer that is the
+// admin: it creates the streams and buckets, as on a real system.
+func startJetStream(t *testing.T) (*testServer, nats.JetStreamContext) {
+	t.Helper()
+	s := startServer(t, func(o *server.Options) {
+		o.JetStream = true
+		o.StoreDir = t.TempDir()
+	})
+	js, err := s.peer(t).JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, js
+}
+
+// jsAck is a JetStream publish ack, from a reply event.
+func jsAck(t *testing.T, e string) (ack struct {
+	Stream    string `json:"stream"`
+	Seq       uint64 `json:"seq"`
+	Duplicate bool   `json:"duplicate"`
+}) {
+	t.Helper()
+	f := strings.Fields(e)
+	if len(f) < 2 || json.Unmarshal([]byte(unb64(t, f[1])), &ack) != nil || ack.Stream == "" {
+		t.Fatalf("not a publish ack: %s", e)
+	}
+	return ack
+}
+
+// JetStream publish: the ack names the stream and sequence; the same message
+// id again is a duplicate, not stored twice.
+func TestJetStreamPublish(t *testing.T) {
+	s, js := startJetStream(t)
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "EVENTS", Subjects: []string{"events.>"}, Storage: nats.MemoryStorage}); err != nil {
+		t.Fatal(err)
+	}
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+
+	d.must("jspub events.a " + b64("one") + " m1")
+	if a := jsAck(t, d.event("reply ", 10*time.Second)); a.Stream != "EVENTS" || a.Seq != 1 || a.Duplicate {
+		t.Fatalf("first publish: %+v", a)
+	}
+	d.must("jspub events.a " + b64("one") + " m1")
+	if a := jsAck(t, d.event("reply ", 10*time.Second)); a.Seq != 1 || !a.Duplicate {
+		t.Fatalf("same message id: %+v", a)
+	}
+	d.must("jspub events.b " + b64("two") + " -")
+	if a := jsAck(t, d.event("reply ", 10*time.Second)); a.Seq != 2 || a.Duplicate {
+		t.Fatalf("no message id: %+v", a)
+	}
+	if si, err := js.StreamInfo("EVENTS"); err != nil || si.State.Msgs != 2 {
+		t.Fatalf("stream holds %v, %v", si, err)
+	}
+}
+
+// JetStream fetch from a pull consumer an admin made: ack, nak (redelivered
+// at once) and nak with a delay (redelivered after it).
+func TestJetStreamFetch(t *testing.T) {
+	s, js := startJetStream(t)
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "WORK", Subjects: []string{"work.>"}, Storage: nats.MemoryStorage}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []string{"one", "two", "three"} {
+		if _, err := js.Publish("work."+m, []byte(m)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := js.AddConsumer("WORK", &nats.ConsumerConfig{Durable: "dev", AckPolicy: nats.AckExplicitPolicy, AckWait: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+
+	// next is one fetched message: its data and ack subject.
+	next := func() (string, string) {
+		t.Helper()
+		f := strings.Fields(d.event("msg ", 10*time.Second))
+		if len(f) < 5 || f[3] == "-" {
+			t.Fatalf("fetched message without an ack subject: %v", f)
+		}
+		return unb64(t, f[4]), f[3]
+	}
+	d.must("fetch WORK dev 3 5000")
+	var acks []string
+	for _, want := range []string{"one", "two", "three"} {
+		data, ack := next()
+		if data != want {
+			t.Fatalf("fetched %q, want %q", data, want)
+		}
+		acks = append(acks, ack)
+	}
+	d.must("ack " + acks[0])
+	d.must("nak " + acks[1])
+	d.must("nakdelay " + acks[2] + " 2000")
+	start := time.Now()
+
+	d.must("fetch WORK dev 1 5000")
+	if data, ack := next(); data != "two" {
+		t.Fatalf("after a nak, fetched %q, want two", data)
+	} else {
+		d.must("ack " + ack)
+	}
+	d.must("fetch WORK dev 1 5000")
+	data, ack := next()
+	if data != "three" || time.Since(start) < 1500*time.Millisecond {
+		t.Fatalf("after a 2s nak, fetched %q after %s", data, time.Since(start))
+	}
+	d.must("ack " + ack)
+	d.must("flush")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ci, err := js.ConsumerInfo("WORK", "dev")
+		if err == nil && ci.NumAckPending == 0 && ci.NumPending == 0 && ci.AckFloor.Stream == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("consumer: %+v, %v", ci, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Key-Value on a bucket an admin made: put, watch a change, delete.
+func TestKeyValue(t *testing.T) {
+	s, js := startJetStream(t)
+	kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "cfg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+
+	d.must("kvput cfg mode " + b64("eco"))
+	if a := jsAck(t, d.event("reply ", 10*time.Second)); a.Stream != "KV_cfg" {
+		t.Fatalf("put ack: %+v", a)
+	}
+	if e, err := kv.Get("mode"); err != nil || string(e.Value()) != "eco" {
+		t.Fatalf("after put: %v, %v", e, err)
+	}
+
+	d.must("kvwatch cfg mode")
+	d.must("flush")
+	if _, err := kv.Put("mode", []byte("boost")); err != nil {
+		t.Fatal(err)
+	}
+	e := d.event("msg ", 10*time.Second)
+	if f := strings.Fields(e); len(f) < 5 || f[2] != "$KV.cfg.mode" || unb64(t, f[4]) != "boost" {
+		t.Fatalf("watch: %s", e)
+	}
+
+	d.must("kvdel cfg mode")
+	jsAck(t, d.event("reply ", 10*time.Second))
+	if _, err := kv.Get("mode"); !errors.Is(err, nats.ErrKeyNotFound) {
+		t.Fatalf("after delete: %v", err)
+	}
+}
+
+// Token authentication; a wrong token is refused.
+func TestToken(t *testing.T) {
+	s := startServer(t, func(o *server.Options) { o.Authorization = "s3cret" })
+	d := bootDevice(t)
+	d.checkSockets()
+	if r := d.do(connectArgs(s, "token="+b64("wrong"))); !strings.HasPrefix(r, "@err") {
+		t.Fatalf("a wrong token connected: %s", r)
+	}
+	d.must(connectArgs(s, "token="+b64("s3cret")))
+	d.must("flush")
+}
+
+// A server given by name: the device resolves it, and TLS checks the
+// certificate against that name, with no server_name set.
+func TestDNSHostname(t *testing.T) {
+	startDNS(t, serverName)
+	p := newPKI(t)
+	s := startTLSServer(t, p, false)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+
+	args := []string{"connect", serverName, strconv.Itoa(s.port), "dns=" + hostFromDevice, "ca=" + b64(string(p.ca.certPEM))}
+	d.must(strings.Join(args, " "))
+	pubSubRequest(t, d, peer)
+}
+
+// Two servers: the device connects with one of them down, then fails over
+// when the other goes down and the first comes up.
+func TestFailover(t *testing.T) {
+	a := startServer(t, nil)
+	bPort := freePort(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(a, "alt="+strconv.Itoa(bPort)))
+	d.must("sub failover.test")
+	d.must("flush")
+
+	b := startServer(t, func(o *server.Options) { o.Port = bPort })
+	a.stop()
+	d.event("disconnected", 15*time.Second)
+	d.event("connected", 45*time.Second)
+	d.must("flush")
+	if err := b.peer(t).Publish("failover.test", []byte("on b")); err != nil {
+		t.Fatal(err)
+	}
+	e := d.event("msg ", 10*time.Second)
+	if f := strings.Fields(e); len(f) < 5 || unb64(t, f[4]) != "on b" {
+		t.Fatalf("after failover: %s", e)
+	}
+}
+
+// TLS 1.2, against a server that offers nothing newer.
+func TestTLS12(t *testing.T) {
+	p := newPKI(t)
+	s := startServer(t, func(o *server.Options) {
+		p.withTLS(false)(o)
+		o.TLSConfig.MaxVersion = tls.VersionTLS12
+	})
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s, tlsOpts(p)...))
+	d.must("flush")
+
+	cz, err := s.srv.Connz(nil)
+	if err != nil || len(cz.Conns) != 1 || cz.Conns[0].TLSVersion != "1.2" {
+		t.Fatalf("connections: %+v, %v", cz, err)
+	}
 }

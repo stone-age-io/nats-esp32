@@ -682,7 +682,8 @@ static void run_websocket_tests(bool use_tls) {
 
     // Cleanup
     ESP_LOGI(TAG, "Closing WebSocket connection...");
-    ws_nats->drain(5000);
+    ws_nats->flush(5000);  // what was published reaches the server
+    ws_nats->disconnect();
     delete ws_nats;
     ws_nats = NULL;
 
