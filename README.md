@@ -43,8 +43,9 @@ address. Nothing in this fork has yet been verified by hand on a board.
 | Refusing an untrusted server, by CA or certificate bundle | Tested | `TestUntrustedServerRefused` |
 | Certificate bundle accepting a public CA | Unverified | |
 | TLS 1.2; TLS on mbedTLS 4.x (ESP-IDF 6.0) | Unverified | upstream reports ESP32-C6 on ESP-IDF 6.0, TLS 1.2 and 1.3 |
-| No socket left open after a refused connect | Tested | `TestUntrustedServerRefused`, `TestBadPasswordRefused` |
-| Reconnect after a dropped connection, subscriptions restored | Unverified | |
+| No socket left open after a refused or cut connect | Tested | `TestUntrustedServerRefused`, `TestBadPasswordRefused`, `TestTLSHandshakeCut` |
+| A dead link noticed by PING (`set_ping_interval`), then reconnect with subscriptions restored | Tested | `TestStaleConnection` |
+| Reconnect after the server restarts | Unverified | |
 | Reconnect backoff with full jitter | Unit tested | `test_backoff_*` |
 | Multiple servers with failover | Unverified | |
 | DNS hostnames | Unverified | |
