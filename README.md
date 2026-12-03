@@ -24,7 +24,8 @@ Each feature is one of:
   works. Treat it as untested until someone does.
 
 The QEMU tests run on ESP-IDF 5.5 (mbedTLS 3.x), target ESP32, dialling an IP
-address. Nothing in this fork has yet been verified by hand on a board.
+address. Wi-Fi, real boards and a long run are checked by hand before each
+release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 
 | Feature | Status | Checked by |
 |---|---|---|

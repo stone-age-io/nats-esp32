@@ -29,6 +29,7 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "espidf_nats.h"
+#include "espidf_nats/service.h"
 
 static const char* TAG = "nats_test";
 
@@ -251,6 +252,28 @@ static void test_request_reply() {
 }
 
 static volatile bool headers_received = false;
+// A service, left running so the release checklist (RELEASING.md) can find
+// it with `nats micro ls` and call it with `nats request example.echo hi`.
+static NATSService* service = NULL;
+static void test_service() {
+    TEST_START("Service");
+    service = new NATSService(nats, "example", "1.0.0", "nats-esp32 example");
+    service->add_endpoint("echo", [](NATSServiceRequest& r) {
+        std::string data(r.data(), r.size());
+        r.respond(data.c_str());
+    }, "example.echo");
+    if (!service->start()) {
+        TEST_FAIL("Service - start");
+        return;
+    }
+    NATSReply reply;
+    if (nats->request("example.echo", "hi", &reply, 5000) == NATS_ERR_NONE && reply.data == "hi") {
+        TEST_PASS("Service");
+    } else {
+        TEST_FAIL("Service - no reply");
+    }
+}
+
 static void test_headers() {
     TEST_START("Headers (HPUB/HMSG)");
 
@@ -745,6 +768,9 @@ static void nats_test_task(void* arg)
 
     test_headers();
     vTaskDelay(pdMS_TO_TICKS(500));
+
+    test_service();
+    vTaskDelay(pdMS_TO_TICKS(500));
     #endif
 
     // Run JetStream tests
@@ -804,20 +830,17 @@ static void nats_test_task(void* arg)
         ESP_LOGW(TAG, "⚠️  Some tests failed. Check logs above.");
     }
 
-    // Keep processing
-    ESP_LOGI(TAG, "Keeping connection alive. Monitoring metrics every 30s...");
+    // Stay connected. The client task does the work; this one only reports,
+    // every 30 seconds, what the release checklist reads (RELEASING.md).
+    ESP_LOGI(TAG, "Keeping connection alive. Reporting every 30s...");
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-
-        static int counter = 0;
-        if (++counter >= 3000) {  // Every 30 seconds
-            counter = 0;
-            nats_connection_metrics_t metrics = nats->get_metrics();
-            ESP_LOGI(TAG, "Metrics: Msgs %llu/%llu, Bytes %llu/%llu, Uptime %lu ms",
-                metrics.msgs_sent, metrics.msgs_received,
-                metrics.bytes_sent, metrics.bytes_received,
-                metrics.uptime);
-        }
+        vTaskDelay(pdMS_TO_TICKS(30000));
+        nats_connection_metrics_t metrics = nats->get_metrics();
+        ESP_LOGI(TAG, "Status: %s, reconnections %u, msgs %llu/%llu, free heap %lu (min %lu)",
+            nats->connected ? "connected" : "disconnected",
+            metrics.reconnections, metrics.msgs_sent, metrics.msgs_received,
+            (unsigned long)esp_get_free_heap_size(),
+            (unsigned long)esp_get_minimum_free_heap_size());
     }
 
     vTaskDelete(NULL);
