@@ -19,6 +19,6 @@ jobs:
         uses: espressif/upload-components-ci-action@v1
         with:
           directories: '.'
-          namespace: 'debsahu'
-          name: 'espidf-nats'
+          namespace: 'stone-age-io'
+          name: 'nats-esp32'
           api_token: ${{ secrets.IDF_COMPONENT_API_TOKEN }}

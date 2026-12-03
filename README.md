@@ -1,8 +1,15 @@
-# NATS - ESP-IDF Client
+# nats-esp32
 
-An ESP-IDF and FreeRTOS compatible C++ library for communicating with a [NATS](http://nats.io) server.
+An ESP-IDF and FreeRTOS C++ client for [NATS](https://nats.io).
 
-> **Note:** This is an actively maintained fork of [daed/espidf-nats](https://github.com/daed/espidf-nats), which was originally ported from [arduino-nats](https://github.com/isobit/arduino-nats). This fork adds comprehensive JetStream support, Key-Value Store, Object Store, TLS/SSL, and many reliability improvements.
+> **Fork notice.** This is a hard fork of [debsahu/espidf-nats](https://github.com/debsahu/espidf-nats)
+> v1.4.0, which forked [daed/espidf-nats](https://github.com/daed/espidf-nats), which was
+> ported from [isobit/arduino-nats](https://github.com/isobit/arduino-nats). Thanks to all
+> three: the history is kept in full. It is maintained by [Stone Age](https://github.com/stone-age-io)
+> and stays a general-purpose NATS client.
+>
+> **2.0 is in progress** and changes the API. Until it is released, the rest of this README
+> describes v1.4.0 as forked, including features 2.0 removes.
 
 ## Features
 
@@ -51,21 +58,21 @@ Notes:
 **Via ESP-IDF Component Registry (recommended):**
 
 ```bash
-idf.py add-dependency "debsahu/espidf-nats^1.4.0"
+idf.py add-dependency "stone-age-io/nats-esp32"   # not published yet: use the git options below
 ```
 
 **Or clone the repository as an ESP-IDF component:**
 
 ```bash
 cd your-esp-idf-project/components
-git clone https://github.com/debsahu/espidf-nats.git
+git clone https://github.com/stone-age-io/nats-esp32.git
 ```
 
 **Or add as a git submodule:**
 
 ```bash
 cd your-esp-idf-project
-git submodule add https://github.com/debsahu/espidf-nats.git components/espidf-nats
+git submodule add https://github.com/stone-age-io/nats-esp32.git components/nats-esp32
 ```
 
 Then include in your code:

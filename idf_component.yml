@@ -1,5 +1,5 @@
 version: 1.4.0
-description: ESP-IDF NATS client header-only library
+description: NATS client for ESP-IDF (hard fork of debsahu/espidf-nats)
 license: MIT
 dependencies:
   idf: ">=4.4"
@@ -12,4 +12,4 @@ dependencies:
     public: true
     rules:
       - if: "idf_version >= 6.0.0"
-url: https://github.com/debsahu/espidf-nats
+url: https://github.com/stone-age-io/nats-esp32

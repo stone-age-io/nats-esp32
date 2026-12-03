@@ -33,7 +33,7 @@ idf_component_register(
 # Define CONFIG_ESP_WEBSOCKET_CLIENT_ENABLE if WebSocket component is available
 if(WEBSOCKET_AVAILABLE)
     target_compile_definitions(${COMPONENT_LIB} INTERFACE CONFIG_ESP_WEBSOCKET_CLIENT_ENABLE=1)
-    message(STATUS "espidf-nats: WebSocket support ENABLED (esp_websocket_client found)")
+    message(STATUS "nats-esp32: WebSocket support ENABLED (esp_websocket_client found)")
 else()
-    message(STATUS "espidf-nats: WebSocket support DISABLED (esp_websocket_client not found)")
+    message(STATUS "nats-esp32: WebSocket support DISABLED (esp_websocket_client not found)")
 endif()
