@@ -51,7 +51,8 @@ static QueueHandle_t lines;  // char* lines from the serial reader task
 static NATS* nats = NULL;
 
 // Decoded connect options. The client keeps pointers into these, so they live
-// until the next connect.
+// until the next connect: the hostname too, which a reconnect reads again.
+static char* opt_host = NULL;
 static char* opt_user = NULL;
 static char* opt_pass = NULL;
 static char* opt_ca = NULL;
@@ -151,6 +152,7 @@ static void cmd_connect(char* args) {
         out("@err usage");
         return;
     }
+    replace(&opt_host, strdup(host));
     nats_tls_config_t tls = {};
     bool use_tls = false;
     unsigned long ping_ms = 0;
@@ -197,7 +199,7 @@ static void cmd_connect(char* args) {
         delete nats;
         nats = NULL;
     }
-    nats = new NATS(host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL);
+    nats = new NATS(opt_host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL);
     nats->on_connect = on_connect;
     nats->on_disconnect = on_disconnect;
     nats->on_error = on_error;
