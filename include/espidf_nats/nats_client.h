@@ -110,6 +110,7 @@ class NATS {
         nats_connection_metrics_t metrics;
         nats_error_code_t last_error_code;
         char server_error[256] = {};      // text of the last -ERR
+        bool awaiting_connect_pong = false;  // CONNECT and PING sent, no PONG yet
         bool draining;
         size_t server_max_payload;        // Max payload size from server INFO (Issue #58, #77)
         SemaphoreHandle_t mutex;          // Protects data structures (subs, pending_messages)
@@ -1416,11 +1417,15 @@ class NATS {
 
                 // Only perform handshake on first INFO (avoid duplicate CONNECT on async INFO updates)
                 if (!connected) {
-                    send_connect();
-                    connected = true;
-                    restore_subscriptions();
-                    if (on_connect != NULL) on_connect();
-                    send_pending_messages();
+                    if (!awaiting_connect_pong) {
+                        // CONNECT, then PING. The server answers PONG only once
+                        // it has accepted CONNECT, and -ERR (or closes) if it has
+                        // not: a bad credential, a revoked user, a refused client
+                        // certificate. The connection counts from the PONG.
+                        send_connect();
+                        send(NATS_CTRL_PING);
+                        awaiting_connect_pong = true;
+                    }
                 } else {
                     // Already connected - just update server capabilities
                     ESP_LOGD(tag, "Received async INFO update (already connected)");
@@ -1632,9 +1637,18 @@ class NATS {
                 send(NATS_CTRL_PONG);
             }
             else if (strcmp(argv[0], NATS_CTRL_PONG) == 0) {
-                if (state_mutex != NULL) xSemaphoreTakeRecursive(state_mutex, portMAX_DELAY);
-                outstanding_pings--;
-                if (state_mutex != NULL) xSemaphoreGiveRecursive(state_mutex);
+                if (awaiting_connect_pong) {
+                    // The server has accepted CONNECT.
+                    awaiting_connect_pong = false;
+                    connected = true;
+                    restore_subscriptions();
+                    if (on_connect != NULL) on_connect();
+                    send_pending_messages();
+                } else {
+                    if (state_mutex != NULL) xSemaphoreTakeRecursive(state_mutex, portMAX_DELAY);
+                    outstanding_pings--;
+                    if (state_mutex != NULL) xSemaphoreGiveRecursive(state_mutex);
+                }
             }
             // INFO is handled before strtok (see above) to preserve JSON integrity
             free(buf);
@@ -2609,12 +2623,11 @@ class NATS {
                     unsigned long start_time = NATSUtil::millis();
                     while (!connected && (NATSUtil::millis() - start_time) < timeout_ms) {
                         // Check for incoming data (INFO message from server)
-                        if (sockfd >= 0) {
-                            if (socket_readable(100000)) {  // 100ms timeout
-                                if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
-                                recv();  // Process INFO message, send CONNECT
-                                if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
-                            }
+                        if (sockfd < 0) break;  // refused or closed while connecting
+                        if (socket_readable(100000)) {  // 100ms timeout
+                            if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
+                            recv();  // INFO, then PONG or -ERR
+                            if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
                         }
                         vTaskDelay(pdMS_TO_TICKS(10));  // Small delay to prevent busy loop
                     }
@@ -2651,6 +2664,7 @@ class NATS {
 
         void disconnect() {
             bool was_connected = connected;
+            awaiting_connect_pong = false;
 
             last_reconnect_attempt = NATSUtil::millis();
             connected = false;

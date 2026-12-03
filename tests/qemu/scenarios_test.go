@@ -182,3 +182,18 @@ func msgData(t *testing.T, event string) string {
 	}
 	return unb64(t, f[4])
 }
+
+// Issue 1.12: connect succeeds only once the server has accepted CONNECT. A
+// wrong password is refused; the right one is accepted.
+func TestBadPasswordRefused(t *testing.T) {
+	s := startServer(t, func(o *server.Options) {
+		o.Users = []*server.User{{Username: "device", Password: "right"}}
+	})
+	d := bootDevice(t)
+	d.checkSockets()
+
+	if r := d.do(connectArgs(s, "user="+b64("device"), "pass="+b64("wrong"))); !strings.HasPrefix(r, "@err") {
+		t.Fatalf("connected with a wrong password: %s", r)
+	}
+	d.must(connectArgs(s, "user="+b64("device"), "pass="+b64("right")))
+}
