@@ -35,6 +35,7 @@ address. Nothing in this fork has yet been verified by hand on a board.
 | Request/reply | Tested | `TestPubSubRequest` |
 | No responders (status 503) | Tested | `TestNoResponders` |
 | Request timeout | Unverified | |
+| Own inbox prefix (`set_inbox_prefix`), so a device can be allowed only its own replies | Tested | `TestInboxPrefix` |
 | Receiving headers (HMSG) | Tested, status line only | `TestNoResponders` |
 | Publishing headers (HPUB) | Unverified | |
 | Permissions violation reported, connection kept | Tested | `TestDeniedSubscription` |
@@ -168,6 +169,7 @@ class NATS {
 	bool connect();			// initiate the connection
 	void disconnect();      // close the connection; it stays closed until connect()
 	void set_ping_interval(unsigned long ms); // how soon a dead link is noticed
+	bool set_inbox_prefix(const char* prefix); // replies to <prefix>.<id>; default _INBOX
 
 	bool connected;			// whether or not the client is connected
 
@@ -769,6 +771,7 @@ Common configuration options can be customized by defining them before including
 ## Version History
 
 ### 2.0.0 (in progress)
+- **`set_inbox_prefix()`** replaces the compile-time `NATS_INBOX_PREFIX` per client, so each device can be allowed to subscribe to its own replies only.
 - **`on_disconnect` and `on_error` carry a reason.** `on_disconnect(reason, text)` and `on_error(code, text)`; `last_server_error()` is gone. `disconnect()` now keeps the client closed: it no longer reconnects by itself.
 - **Callbacks are `std::function`.** A handler can capture state or `this`. A message's pointers are valid only until the callback returns.
 - **Removed the admin APIs.** Creating, changing and deleting streams, consumers and KV buckets, the Object Store, Direct Get, consumer pause, ordered consumers, account info and `jetstream_pull` (use `jetstream_fetch`) are gone. Devices publish, fetch and use existing buckets; an admin sets the rest up.

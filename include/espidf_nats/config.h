@@ -45,7 +45,8 @@
 // Default connection settings
 #define NATS_DEFAULT_PORT 4222
 
-// Inbox settings for request/reply
+// Inbox settings for request/reply. The prefix is the default; each client
+// can set its own with set_inbox_prefix().
 #define NATS_INBOX_PREFIX "_INBOX."
 #define NATS_INBOX_ID_LENGTH 22
 

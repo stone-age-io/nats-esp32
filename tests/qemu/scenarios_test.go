@@ -288,3 +288,61 @@ func TestDisconnectReasons(t *testing.T) {
 		t.Fatalf("want network, got: %s", e)
 	}
 }
+
+// Issue 2.3: each client has its own inbox prefix and may subscribe only to
+// it. Both can make requests; neither can subscribe to the other's replies.
+func TestInboxPrefix(t *testing.T) {
+	own := func(prefix string) *server.Permissions {
+		return &server.Permissions{
+			Publish:   &server.SubjectPermission{Allow: []string{"svc.>"}},
+			Subscribe: &server.SubjectPermission{Allow: []string{prefix + ".>"}},
+		}
+	}
+	s := startServer(t, func(o *server.Options) {
+		o.Users = []*server.User{
+			{Username: "dev1", Password: "pw", Permissions: own("_INBOX_dev1")},
+			{Username: "dev2", Password: "pw", Permissions: own("_INBOX_dev2")},
+			{Username: "svc", Password: "pw"},
+		}
+	})
+	svc := s.peer(t, nats.UserInfo("svc", "pw"))
+	if _, err := svc.Subscribe("svc.echo", func(m *nats.Msg) { _ = m.Respond(m.Data) }); err != nil {
+		t.Fatal(err)
+	}
+	_ = svc.Flush()
+
+	// The other client, in Go.
+	denied := make(chan error, 4)
+	dev2 := s.peer(t, nats.UserInfo("dev2", "pw"), nats.CustomInboxPrefix("_INBOX_dev2"),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) { denied <- err }))
+	if _, err := dev2.Request("svc.echo", []byte("from dev2"), 5*time.Second); err != nil {
+		t.Fatalf("dev2 request: %v", err)
+	}
+
+	// The device.
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s, "user="+b64("dev1"), "pass="+b64("pw"), "inbox=_INBOX_dev1"))
+	d.must("request svc.echo " + b64("from dev1") + " 5000")
+	if got := unb64(t, strings.Fields(d.event("reply ", 10*time.Second))[1]); got != "from dev1" {
+		t.Fatalf("device reply %q", got)
+	}
+
+	// Neither may read the other's replies.
+	d.must("sub _INBOX_dev2.>")
+	if e := d.event("error ", 10*time.Second); !strings.HasPrefix(e, "error Permission violation ") {
+		t.Fatalf("device subscribed to dev2's inbox: %s", e)
+	}
+	if _, err := dev2.SubscribeSync("_INBOX_dev1.>"); err != nil {
+		t.Fatal(err)
+	}
+	_ = dev2.Flush()
+	select {
+	case err := <-denied:
+		if !strings.Contains(strings.ToLower(err.Error()), "permissions violation") {
+			t.Fatalf("dev2: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("dev2 subscribed to the device's inbox")
+	}
+}

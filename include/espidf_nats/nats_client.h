@@ -118,6 +118,7 @@ class NATS {
         char server_error[256] = {};      // text of the last -ERR
         nats_disconnect_reason_t disconnect_reason = NATS_DISCONNECT_NETWORK;  // for the next close_connection()
         bool closed_by_app = false;       // disconnect() was called: process() does not reconnect
+        char inbox_prefix[64] = NATS_INBOX_PREFIX;  // ends with a dot; see set_inbox_prefix()
         bool awaiting_connect_pong = false;  // CONNECT and PING sent, no PONG yet
         bool draining;
         size_t server_max_payload;        // Max payload size from server INFO (Issue #58, #77)
@@ -143,6 +144,26 @@ class NATS {
         // so this sets how soon a dead link is noticed. Default
         // NATS_PING_INTERVAL (2 minutes).
         void set_ping_interval(unsigned long ms) { ping_timer.set_interval(ms); }
+
+        // The prefix of the reply subjects this client's requests use, without
+        // the trailing dot: replies go to <prefix>.<random>. The default,
+        // _INBOX, is shared by every client, so a role that lets devices make
+        // requests lets each read the others' replies. Give each device its own
+        // (e.g. _INBOX_<device>) and allow it to subscribe to <prefix>.> only.
+        // Set it before connecting. Returns false, and changes nothing, for an
+        // empty prefix, an empty token (a leading, trailing or double dot), a space
+        // or wildcard, or one over 40 chars.
+        bool set_inbox_prefix(const char* prefix) {
+            if (prefix == NULL) return false;
+            size_t n = strlen(prefix);
+            if (n == 0 || n > 40 || strpbrk(prefix, " \t\r\n*>") != NULL ||
+                prefix[0] == '.' || prefix[n - 1] == '.' || strstr(prefix, "..") != NULL) {
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return false;
+            }
+            snprintf(inbox_prefix, sizeof(inbox_prefix), "%s.", prefix);
+            return true;
+        }
 
     public:
         /**
@@ -1854,16 +1875,16 @@ class NATS {
         }
 
         char* generate_inbox_subject() {
-            size_t size = strlen(NATS_INBOX_PREFIX) + NATS_INBOX_ID_LENGTH + 1;
+            size_t size = strlen(inbox_prefix) + NATS_INBOX_ID_LENGTH + 1;
             char* buf = (char*)malloc(size);
             if (buf == NULL) {
                 ESP_LOGE(tag, "Failed to allocate memory for inbox subject");
                 return NULL;
             }
-            strcpy(buf, NATS_INBOX_PREFIX);
+            strcpy(buf, inbox_prefix);
             int i;
             size_t alphanum_len = sizeof(NATSUtil::alphanums) - 1;
-            for (i = strlen(NATS_INBOX_PREFIX); i < size - 1; i++) {
+            for (i = strlen(inbox_prefix); i < size - 1; i++) {
                 // Avoid modulo bias by using rejection sampling
                 uint32_t random_val;
                 uint32_t max_valid = (UINT32_MAX / alphanum_len) * alphanum_len;
