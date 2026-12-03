@@ -104,6 +104,32 @@ func (s *testServer) reload(t *testing.T, mod func(*server.Options)) {
 	s.opts = o
 }
 
+// stop and start restart the server: start runs a fresh one with the same
+// options on the same port, as a device sees a restart.
+func (s *testServer) stop() {
+	s.srv.Shutdown()
+	s.srv.WaitForShutdown()
+}
+
+func (s *testServer) start(t *testing.T) {
+	t.Helper()
+	o := s.opts.Clone()
+	o.Port = s.port
+	srv, err := server.NewServer(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("NATS_LOG") != "" {
+		srv.ConfigureLogger()
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("nats-server did not restart")
+	}
+	t.Cleanup(srv.Shutdown)
+	s.srv = srv
+}
+
 // peer is the Go client on the other end of the device's messages.
 func (s *testServer) peer(t *testing.T, opts ...nats.Option) *nats.Conn {
 	t.Helper()

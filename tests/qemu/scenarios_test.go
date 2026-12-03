@@ -604,3 +604,41 @@ func TestCredentialReplaced(t *testing.T) {
 	d.event("connected", 45*time.Second)
 	d.must("flush")
 }
+
+// The server restarts while the device is connected. The device reconnects by
+// itself, its subscription comes back, and what it published while the server
+// was down is sent once it is back. The device subscribes to what it publishes:
+// a reconnect restores subscriptions before it sends the buffer, so it receives
+// its own buffered message, and no peer has to win a race to subscribe first.
+func TestServerRestart(t *testing.T) {
+	s := startServer(t, nil)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+	d.must("sub restart.test")
+	d.must("flush")
+
+	s.stop()
+	if e := d.event("disconnected", 15*time.Second); !strings.HasPrefix(e, "disconnected network") {
+		t.Fatalf("want a network disconnect, got: %s", e)
+	}
+	d.must("pub restart.test " + b64("while down"))
+	time.Sleep(5 * time.Second) // a few reconnect attempts fail
+	s.start(t)
+
+	d.event("connected", 45*time.Second)
+	want := func(data string) {
+		t.Helper()
+		e := d.event("msg", 10*time.Second)
+		if f := strings.Fields(e); len(f) < 5 || f[2] != "restart.test" || unb64(t, f[4]) != data {
+			t.Fatalf("want %q on restart.test, got: %s", data, e)
+		}
+	}
+	want("while down")
+
+	peer := s.peer(t)
+	if err := peer.Publish("restart.test", []byte("after restart")); err != nil {
+		t.Fatal(err)
+	}
+	want("after restart")
+}

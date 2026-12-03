@@ -51,7 +51,7 @@ release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 | No socket left open after a refused or cut connect | Tested | `TestUntrustedServerRefused`, `TestBadPasswordRefused`, `TestTLSHandshakeCut` |
 | Disconnect reason: closed, authentication, network, stale | Tested | `TestDisconnectReasons`, `TestStaleConnection` |
 | A dead link noticed by PING (`set_ping_interval`), then reconnect with subscriptions restored | Tested | `TestStaleConnection` |
-| Reconnect after the server restarts | Unverified | |
+| Reconnect after the server restarts, subscriptions restored | Tested | `TestServerRestart` |
 | Reconnect backoff with full jitter | Unit tested | `test_backoff_*` |
 | Multiple servers with failover | Unverified | |
 | DNS hostnames | Unverified | |
@@ -65,7 +65,7 @@ release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 | JetStream publish with ack, deduplication | Unverified; ack parser unit tested | `test_pub_ack_*` |
 | JetStream fetch, ack, nak, delayed ack | Unverified | |
 | Key-Value get, put, delete, watch | Unverified | |
-| Offline message buffering, replayed on reconnect | Unverified | |
+| Offline message buffering, replayed on reconnect | Tested | `TestServerRestart` |
 | Drain | Unverified | |
 | Connection metrics, `last_error()` | Unverified | |
 | Callbacks as `std::function` (lambdas that capture, member functions) | Tested, free functions; member function builds | every scenario; `example/` |
