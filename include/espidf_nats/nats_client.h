@@ -2252,16 +2252,33 @@ class NATS {
                 return false;
             }
 
-            // Configure certificate verification
-            if (tls_config.ca_cert != NULL) {
-                mbedtls_ssl_conf_ca_chain(mbedtls_conf, mbedtls_cacert, NULL);
-                if (tls_config.skip_cert_verification) {
-                    mbedtls_ssl_conf_authmode(mbedtls_conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
-                } else {
-                    mbedtls_ssl_conf_authmode(mbedtls_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-                }
-            } else {
+            // Configure certificate verification. Never drop to no verification
+            // silently: without a CA or the bundle, the application must have
+            // asked for skip_cert_verification.
+            bool has_ca_cert = (tls_config.ca_cert != NULL && tls_config.ca_cert_len > 0);
+            if (tls_config.skip_cert_verification) {
+                ESP_LOGW(tag, "TLS: the server certificate is NOT verified (skip_cert_verification)");
                 mbedtls_ssl_conf_authmode(mbedtls_conf, MBEDTLS_SSL_VERIFY_NONE);
+            } else if (has_ca_cert) {
+                mbedtls_ssl_conf_ca_chain(mbedtls_conf, mbedtls_cacert, NULL);
+                mbedtls_ssl_conf_authmode(mbedtls_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+            } else if (tls_config.crt_bundle_attach != NULL) {
+                // esp_crt_bundle_attach(void* conf), passed in as a void* so this
+                // header does not depend on the bundle being enabled.
+                typedef esp_err_t (*crt_bundle_attach_fn)(void*);
+                crt_bundle_attach_fn attach = (crt_bundle_attach_fn)tls_config.crt_bundle_attach;
+                if (attach(mbedtls_conf) != ESP_OK) {
+                    ESP_LOGE(tag, "Failed to attach the certificate bundle");
+                    cleanup_mbedtls();
+                    last_error_code = NATS_ERR_TLS_INIT_FAILED;
+                    return false;
+                }
+                mbedtls_ssl_conf_authmode(mbedtls_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+            } else {
+                ESP_LOGE(tag, "TLS: no CA certificate or bundle to verify the server with");
+                cleanup_mbedtls();
+                last_error_code = NATS_ERR_INVALID_CONFIG;
+                return false;
             }
 
 #if MBEDTLS_VERSION_NUMBER < 0x04000000
