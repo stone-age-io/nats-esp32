@@ -30,6 +30,7 @@
 #include "nvs_flash.h"
 #include "espidf_nats.h"
 #include "espidf_nats/service.h"
+#include "esp_crt_bundle.h"
 
 static const char* TAG = "nats_test";
 
@@ -63,6 +64,8 @@ static const char ca_cert[] =
 #define RUN_JETSTREAM_TESTS    1   // JetStream publish and fetch (needs TEST_STREAM)
 #define RUN_KV_TESTS           1   // Key-Value put and get (needs test_config)
 #define RUN_ADVANCED_TESTS     1   // Metrics, reconnection
+#define RUN_PUBLIC_CA_TEST     1   // TLS to a public server with the certificate bundle (needs internet)
+#define PUBLIC_NATS_SERVER     "demo.nats.io"  // NATS's demo server: STARTTLS on 4222, a Let's Encrypt certificate
 
 // WebSocket Tests - Set to 1 and update WEBSOCKET_SERVER_IP to test
 // Requires: esp_websocket_client component (add to idf_component.yml)
@@ -427,6 +430,23 @@ static void test_kv_get() {
 // ============================================================================
 // ADVANCED TESTS
 // ============================================================================
+
+// The certificate bundle accepts a server with a publicly trusted
+// certificate. CI cannot check this without depending on an outside server,
+// so the release checklist does (RELEASING.md).
+static void test_public_ca() {
+    TEST_START("TLS to a public server, certificate bundle");
+    nats_tls_config_t tls = {};
+    tls.enabled = true;
+    tls.crt_bundle_attach = (void*)esp_crt_bundle_attach;
+    NATS* pub = new NATS(PUBLIC_NATS_SERVER, 4222, NULL, NULL, &tls);
+    bool ok = pub->connect() && pub->flush(5000);
+    if (!ok) ESP_LOGE(TAG, "%s: %s", PUBLIC_NATS_SERVER, pub->last_error_string());
+    pub->disconnect();
+    delete pub;
+    if (ok) TEST_PASS("TLS to a public server, certificate bundle");
+    else TEST_FAIL("TLS to a public server - check internet access, then the bundle");
+}
 
 static void test_connection_metrics() {
     TEST_START("Connection Metrics");
@@ -801,6 +821,11 @@ static void nats_test_task(void* arg)
     vTaskDelay(pdMS_TO_TICKS(500));
 
     test_reconnection();
+    vTaskDelay(pdMS_TO_TICKS(500));
+    #endif
+
+    #if RUN_PUBLIC_CA_TEST
+    test_public_ca();
     vTaskDelay(pdMS_TO_TICKS(500));
     #endif
 

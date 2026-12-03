@@ -46,7 +46,7 @@ release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 | TLS (STARTTLS) verified against a CA | Tested, TLS 1.3 | `TestTLS`, `TestTLSMessagesSentTogether` |
 | Mutual TLS | Tested | `TestMTLS` |
 | Refusing an untrusted server, by CA or certificate bundle | Tested | `TestUntrustedServerRefused` |
-| Certificate bundle accepting a public CA | Unverified | |
+| Certificate bundle accepting a public CA | Unverified; checked by hand before each release | `RELEASING.md` step 1 (`demo.nats.io`) |
 | TLS 1.2; TLS 1.3 on mbedTLS 3.x (ESP-IDF 5.5) and 4.x (ESP-IDF 6.0) | Tested | `TestTLS12`; every TLS scenario runs on both ESP-IDF lines |
 | No socket left open after a refused or cut connect | Tested | `TestUntrustedServerRefused`, `TestBadPasswordRefused`, `TestTLSHandshakeCut` |
 | Disconnect reason: closed, authentication, network, stale | Tested | `TestDisconnectReasons`, `TestStaleConnection` |

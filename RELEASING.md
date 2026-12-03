@@ -35,7 +35,9 @@ on the bench.
 
 1. **Everything in the example passes.** The summary at the end says
    `ALL TESTS PASSED`: pub/sub over TLS on Wi-Fi, request/reply, headers, a
-   service, JetStream, Key-Value, reconnection.
+   service, JetStream, Key-Value, reconnection, and TLS to `demo.nats.io`
+   with the certificate bundle. The last needs the board to reach the
+   internet; it is the only check of the bundle accepting a public CA.
 2. **The device answers from outside.** From the host:
    - `nats request test.echo hi` gets `hi` back;
    - `nats micro ls` lists the `example` service;
