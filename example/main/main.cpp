@@ -167,7 +167,6 @@ static void test_basic_pubsub() {
 
     // Wait for message
     for (int i = 0; i < 50; i++) {
-        nats->process();
         if (pubsub_received) break;
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -218,7 +217,6 @@ static void test_member_callback() {
     nats->publish("test.member", "two");
 
     for (int i = 0; i < 50 && counter.count() < 2; i++) {
-        nats->process();
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 
@@ -251,7 +249,6 @@ static void test_request_reply() {
 
     // Wait for response
     for (int i = 0; i < 50; i++) {
-        nats->process();
         if (request_replied) break;
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -285,7 +282,6 @@ static void test_headers() {
 
     // Wait for message
     for (int i = 0; i < 50; i++) {
-        nats->process();
         if (headers_received) break;
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -317,7 +313,6 @@ static void test_jetstream_publish() {
     );
 
     for (int i = 0; i < 100; i++) {
-        nats->process();
         if (js_published) break;
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -349,7 +344,6 @@ static void test_jetstream_fetch() {
     );
 
     for (int i = 0; i < 60; i++) {
-        nats->process();
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 
@@ -380,7 +374,6 @@ static void test_kv_put() {
     );
 
     for (int i = 0; i < 100; i++) {
-        nats->process();
         if (kv_put_done) break;
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -407,7 +400,6 @@ static void test_kv_get() {
     );
 
     for (int i = 0; i < 100; i++) {
-        nats->process();
         if (kv_get_done) break;
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -476,7 +468,6 @@ static void test_reconnection() {
 
     // Wait for connection to establish
     for (int i = 0; i < 100; i++) {
-        nats->process();
         if (nats->connected) break;
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -493,7 +484,6 @@ static void test_reconnection() {
 
     // Wait for message
     for (int i = 0; i < 50; i++) {
-        nats->process();
         if (reconnect_msg_received) break;
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -534,7 +524,6 @@ static void test_websocket_pubsub() {
     ws_nats->publish("ws.test.basic", "Hello WebSocket NATS!");
 
     for (int i = 0; i < 50; i++) {
-        ws_nats->process();
         if (ws_pubsub_received) break;
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -564,7 +553,6 @@ static void test_websocket_request_reply() {
     });
 
     for (int i = 0; i < 50; i++) {
-        ws_nats->process();
         if (ws_request_replied) break;
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -592,7 +580,6 @@ static void test_websocket_jetstream() {
     );
 
     for (int i = 0; i < 100; i++) {
-        ws_nats->process();
         if (ws_jetstream_ack) break;
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -675,7 +662,6 @@ static void run_websocket_tests(bool use_tls) {
 
     // Process connection handshake
     for (int i = 0; i < 100; i++) {
-        ws_nats->process();
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
@@ -757,7 +743,6 @@ static void nats_test_task(void* arg)
 
     // Process connection handshake
     for (int i = 0; i < 100; i++) {
-        nats->process();
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
@@ -843,7 +828,6 @@ static void nats_test_task(void* arg)
     // Keep processing
     ESP_LOGI(TAG, "Keeping connection alive. Monitoring metrics every 30s...");
     while (1) {
-        nats->process();
         vTaskDelay(pdMS_TO_TICKS(10));
 
         static int counter = 0;

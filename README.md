@@ -52,7 +52,7 @@ address. Nothing in this fork has yet been verified by hand on a board.
 | Reconnect backoff with full jitter | Unit tested | `test_backoff_*` |
 | Multiple servers with failover | Unverified | |
 | DNS hostnames | Unverified | |
-| `connect_async()` | Unverified | |
+| The client runs its own task: reads, PINGs, reconnects and callbacks, while the application publishes from another | Tested | every scenario: the puppet never drives the client |
 | Token, NKey and JWT authentication | Unverified | |
 | WebSocket (`ws://`, `wss://`) | Unverified, builds only | |
 | JetStream publish with ack, deduplication | Unverified; ack parser unit tested | `test_pub_ack_*` |
@@ -191,7 +191,6 @@ class NATS {
 
 	int request(const char* subject, const char* msg, sub_cb cb, const int max_wanted = 1);
 
-	void process();			// process pending messages from the buffer, must be called regularly in loop()
 }
 ```
 
@@ -307,12 +306,8 @@ if (nats->connect()) {
         ESP_LOGI(TAG, "Received: %s", e.data);
     });
 
-    while(1) {
-        nats->process();
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
+    // The client runs on its own task: nothing to call in a loop.
 }
-delete nats;  // Factory methods return pointers
 ```
 
 ### Secure WebSocket (wss://)
@@ -425,26 +420,26 @@ nats.request_with_timeout(
 );
 ```
 
-### Async/Non-blocking Connection
+### The client task
 
-Use async connection for better FreeRTOS task integration:
+The client runs on its own FreeRTOS task, started by the first `connect()`.
+That task reads the socket, sends PINGs, times out requests and reconnects;
+there is nothing to call in a loop. Every callback runs on it, so a callback
+must not block for long, and work that belongs on another task (an ESPHome
+main loop, say) should be handed over to it.
 
 ```c
-nats.connect_async([](bool success) {
-    if (success) {
-        ESP_LOGI(TAG, "Connected!");
-        // Start subscribing, publishing, etc.
-    } else {
-        ESP_LOGE(TAG, "Connection failed!");
-    }
-});
+nats.set_task_config(8192, 5);     // stack, priority, optional core; before connect()
 
-// Continue with other work while connecting
-while (1) {
-    nats.process();  // Handles async connection
-    vTaskDelay(pdMS_TO_TICKS(10));
+if (!nats.connect()) {             // waits for the first attempt (15 s by default)
+    ESP_LOGW(TAG, "not yet: %s", nats.last_error_string());  // it keeps trying
 }
+
+nats.connect(0);                   // or: do not wait; on_connect says when it is up
 ```
+
+Publish, subscribe and request from any task. `connect()` and `disconnect()`
+must not be called from a callback.
 
 ### JetStream Support
 
@@ -785,6 +780,7 @@ Common configuration options can be customized by defining them before including
 ## Version History
 
 ### 2.0.0 (in progress)
+- **The client runs its own task.** `process()` and `connect_async()` are gone: `connect()` starts the task, and `connect(0)` returns without waiting. Callbacks run on that task.
 - **The client copies every string it keeps** (hostnames, credentials, certificates), so the caller can free its own after the call.
 - **`NATSHeaders`** builds and reads header blocks; nothing searches raw header text.
 - **`set_inbox_prefix()`** replaces the compile-time `NATS_INBOX_PREFIX` per client, so each device can be allowed to subscribe to its own replies only.

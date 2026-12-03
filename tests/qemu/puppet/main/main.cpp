@@ -339,13 +339,13 @@ extern "C" void app_main(void) {
     xTaskCreate(serial_reader, "serial", 4096, NULL, 5, NULL);
     out("@ready");
 
-    // Commands and the client run on this one task, as the client expects.
+    // Commands run on this task; the client runs on its own, and its
+    // callbacks print from there.
     for (;;) {
         char* line;
-        if (xQueueReceive(lines, &line, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (xQueueReceive(lines, &line, portMAX_DELAY) == pdTRUE) {
             handle(line);
             free(line);
         }
-        if (nats != NULL) nats->process();
     }
 }

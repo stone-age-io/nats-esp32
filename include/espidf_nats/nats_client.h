@@ -25,6 +25,8 @@
 #include <mbedtls/net_sockets.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <freertos/event_groups.h>
 #include "config.h"
 #include "util.h"
 #include "types.h"
@@ -56,7 +58,6 @@ typedef std::function<void(nats_error_code_t code, const char* text)> error_cb;
 // text is the server's -ERR text for NATS_DISCONNECT_AUTH and
 // NATS_DISCONNECT_SERVER_ERROR, and empty otherwise.
 typedef std::function<void(nats_disconnect_reason_t reason, const char* text)> disconnect_cb;
-typedef std::function<void(bool success)> connect_cb;
 
 class NATS {
 
@@ -110,7 +111,6 @@ class NATS {
         unsigned long reconnect_delay_ms = 0;  // drawn once per attempt, see schedule_reconnect()
 
         ConnectState connect_state;
-        connect_cb async_connect_cb;
         int log_tick_count;
 
         nats_connection_metrics_t metrics;
@@ -118,6 +118,92 @@ class NATS {
         char server_error[256] = {};      // text of the last -ERR
         nats_disconnect_reason_t disconnect_reason = NATS_DISCONNECT_NETWORK;  // for the next close_connection()
         bool closed_by_app = false;       // disconnect() was called: process() does not reconnect
+
+        // The client task. Everything that reads the socket, and every
+        // callback, runs on it; other tasks publish and subscribe under the
+        // mutexes, and ask it to open or close the connection.
+        TaskHandle_t task = NULL;
+        EventGroupHandle_t task_events = NULL;
+        static const EventBits_t EV_OPEN_DONE = 1 << 0;
+        static const EventBits_t EV_CLOSE_DONE = 1 << 1;
+        static const EventBits_t EV_STOPPED = 1 << 2;
+        volatile bool open_requested = false;
+        volatile bool open_ok = false;
+        volatile bool close_requested = false;
+        volatile bool stop_requested = false;
+        uint32_t task_stack = 8192;
+        UBaseType_t task_priority = 5;
+        BaseType_t task_core = tskNO_AFFINITY;
+
+        bool on_client_task() const {
+            return task != NULL && xTaskGetCurrentTaskHandle() == task;
+        }
+
+        bool start_task() {
+            if (task != NULL) return true;
+            if (task_events == NULL) task_events = xEventGroupCreate();
+            if (task_events == NULL) {
+                last_error_code = NATS_ERR_OUT_OF_MEMORY;
+                return false;
+            }
+            stop_requested = false;
+            if (xTaskCreatePinnedToCore(task_main, "nats", task_stack, this, task_priority, &task, task_core) != pdPASS) {
+                task = NULL;
+                last_error_code = NATS_ERR_OUT_OF_MEMORY;
+                return false;
+            }
+            return true;
+        }
+
+        static void task_main(void* arg) { static_cast<NATS*>(arg)->run(); }
+
+        void run() {
+            while (!stop_requested) {
+                if (close_requested) {
+                    close_requested = false;
+                    closed_by_app = true;
+                    disconnect_reason = NATS_DISCONNECT_CLOSED;
+                    close_connection();
+                    xEventGroupSetBits(task_events, EV_CLOSE_DONE);
+                    continue;
+                }
+                if (open_requested) {
+                    open_requested = false;
+                    closed_by_app = false;
+                    open_ok = connected || open_connection();
+                    if (!open_ok) last_reconnect_attempt = NATSUtil::millis();
+                    xEventGroupSetBits(task_events, EV_OPEN_DONE);
+                    continue;
+                }
+                process();
+                // Wait for data, or a moment, before the next turn.
+                if (transport != NULL && transport->is_connected()) {
+                    transport->has_data_available(20);
+                } else if (sockfd >= 0) {
+                    socket_readable(20000);
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(20));
+                }
+            }
+            closed_by_app = true;
+            disconnect_reason = NATS_DISCONNECT_CLOSED;
+            close_connection();
+            task = NULL;
+            xEventGroupSetBits(task_events, EV_STOPPED);
+            vTaskDelete(NULL);
+        }
+
+        // Stops the client task and waits for it; the connection is closed.
+        void stop_task() {
+            if (task == NULL) return;
+            if (on_client_task()) {
+                ESP_LOGE(tag, "the client was deleted from its own callback");
+                return;
+            }
+            xEventGroupClearBits(task_events, EV_STOPPED);
+            stop_requested = true;
+            xEventGroupWaitBits(task_events, EV_STOPPED, pdTRUE, pdFALSE, portMAX_DELAY);
+        }
         // Copies of the strings the client keeps (hostnames, credentials, PEMs),
         // so a caller may free its own as soon as a call returns. Zeroed when
         // freed. Auth copies are separate because set_auth() replaces them.
@@ -240,7 +326,6 @@ class NATS {
             reconnect_attempts(0),
             last_reconnect_attempt(0),
             connect_state(DISCONNECTED),
-            async_connect_cb(nullptr),
             log_tick_count(0),
             last_error_code(NATS_ERR_NONE),
             connected(false),
@@ -344,7 +429,6 @@ class NATS {
             reconnect_attempts(0),
             last_reconnect_attempt(0),
             connect_state(DISCONNECTED),
-            async_connect_cb(nullptr),
             log_tick_count(0),
             last_error_code(NATS_ERR_NONE),
             connected(false),
@@ -433,6 +517,11 @@ class NATS {
 
         // Destructor to cleanup resources
         ~NATS() {
+            stop_task();
+            if (task_events != NULL) {
+                vEventGroupDelete(task_events);
+                task_events = NULL;
+            }
             // Close the socket if one is open, connected or not
             if (connected || sockfd >= 0) {
                 disconnect();
@@ -2661,9 +2750,9 @@ class NATS {
             return false;
         }
 
-    public:
-        bool connect(unsigned long timeout_ms = 5000) {
-            closed_by_app = false;
+        // One attempt to connect, on the client task, blocking until the
+        // server accepts or refuses. Each server in the list is tried once.
+        bool open_connection(unsigned long timeout_ms = 5000) {
             // Check if already connected
             if (connected) {
                 ESP_LOGW(tag, "Already connected to NATS server");
@@ -2730,13 +2819,6 @@ class NATS {
             return false;
         }
 
-        void connect_async(connect_cb callback) {
-            closed_by_app = false;
-            async_connect_cb = callback;
-            connect_state = CONNECTING;
-            // Connection will be attempted in process()
-        }
-
     private:
         // Ends the connection. The reason is disconnect_reason, set by whoever
         // knew the cause; anything else is the network. Subscriptions are kept,
@@ -2750,7 +2832,6 @@ class NATS {
             schedule_reconnect();
             connected = false;
             connect_state = DISCONNECTED;
-            async_connect_cb = nullptr;
 
             // Set a generic error code if nothing else is flagged
             if (last_error_code == NATS_ERR_NONE) {
@@ -2759,7 +2840,9 @@ class NATS {
 
             // Disconnect transport if using transport abstraction
             if (transport != NULL) {
+                if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
                 transport->disconnect();
+                if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                 // Don't clean up legacy resources when using transport
                 if (was_connected && on_disconnect) on_disconnect(reason, (reason == NATS_DISCONNECT_AUTH || reason == NATS_DISCONNECT_SERVER_ERROR) ? server_error : "");
                 return;
@@ -2767,6 +2850,9 @@ class NATS {
 
             // Legacy cleanup (when not using transport)
             // Clean up mbedtls resources (STARTTLS mode)
+            // Under io_mutex, so a publish on another task never writes to a
+            // socket or TLS context that is being freed.
+            if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
             if (using_mbedtls_directly) {
                 cleanup_mbedtls();
             }
@@ -2775,6 +2861,7 @@ class NATS {
                 ::close(sockfd);  // Always close socket in STARTTLS mode
                 sockfd = -1;
             }
+            if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
 
             // NOTE: We intentionally do NOT delete subscriptions here!
             // Subscriptions are preserved so they can be restored on reconnect.
@@ -2784,13 +2871,54 @@ class NATS {
         }
 
     public:
-        // Closes the connection and keeps it closed: process() does not
-        // reconnect until connect() or connect_async() is called again.
-        // Subscriptions are kept for that reconnect; shutdown() drops them.
+        // ---------- the client task ----------
+
+        // Stack, priority and core of the client task. Set before connect().
+        // TLS needs a large stack: mbedTLS does the handshake on it.
+        void set_task_config(uint32_t stack_size, UBaseType_t priority, BaseType_t core = tskNO_AFFINITY) {
+            task_stack = stack_size;
+            task_priority = priority;
+            task_core = core;
+        }
+
+        // Starts the client task, if it is not running, and has it connect.
+        // With a timeout, waits that long for the attempt to finish and
+        // returns whether it connected; on failure, last_error() says why and
+        // the task keeps trying, with backoff. With 0, returns at once:
+        // on_connect says when it is up. The client reconnects by itself
+        // from then on, until disconnect().
+        bool connect(unsigned long timeout_ms = 15000) {
+            if (on_client_task()) {
+                ESP_LOGE(tag, "connect() called from a callback");
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return false;
+            }
+            if (!start_task()) return false;
+            xEventGroupClearBits(task_events, EV_OPEN_DONE);
+            open_ok = false;
+            open_requested = true;
+            if (timeout_ms == 0) return true;
+            EventBits_t bits = xEventGroupWaitBits(task_events, EV_OPEN_DONE, pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
+            if (!(bits & EV_OPEN_DONE)) {
+                last_error_code = NATS_ERR_CONNECTION_FAILED;
+                return false;
+            }
+            return open_ok;
+        }
+
+        // Closes the connection and keeps it closed: the client does not
+        // reconnect until connect() is called again. Subscriptions are kept
+        // for that reconnect; shutdown() drops them. Returns once it is closed.
         void disconnect() {
-            closed_by_app = true;
-            disconnect_reason = NATS_DISCONNECT_CLOSED;
-            close_connection();
+            if (task == NULL || on_client_task()) {
+                closed_by_app = true;
+                disconnect_reason = NATS_DISCONNECT_CLOSED;
+                close_connection();
+                return;
+            }
+            xEventGroupClearBits(task_events, EV_CLOSE_DONE);
+            close_requested = true;
+            xEventGroupWaitBits(task_events, EV_CLOSE_DONE, pdTRUE, pdFALSE, portMAX_DELAY);
         }
 
         // Fully close the connection and clean up all subscriptions
@@ -3332,8 +3460,12 @@ class NATS {
 
             unsigned long start_time = NATSUtil::millis();
             while ((NATSUtil::millis() - start_time) < timeout_ms) {
+                if (!on_client_task()) {
+                    // The client task reads the PONG.
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
                 // Handle transport-based connections (WebSocket)
-                if (transport != NULL) {
+                else if (transport != NULL) {
                     if (transport->has_data_available(10)) {
                         if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
                         recv();
@@ -3415,23 +3547,11 @@ class NATS {
             }
         }
 
+    private:
+        // One turn of the client task: read, request timeouts, PINGs, reconnect.
         void process() {
             if (log_tick_count++ % 1000 == 0) {
                 //ESP_LOGI(tag, "(tick %d) Outstanding pings: %d, Reconnect attempts: %d", log_tick_count, outstanding_pings, reconnect_attempts);
-            }
-
-            // Handle async connect
-            bool has_connection = (transport != NULL && transport->is_connected()) || sockfd >= 0;
-            if (connect_state == CONNECTING && async_connect_cb && !has_connection) {
-                bool success = connect();
-                if (success) {
-                    connect_state = CONNECTED;
-                } else {
-                    connect_state = DISCONNECTED;
-                }
-                async_connect_cb(success);
-                async_connect_cb = nullptr;
-                return;
             }
 
             // Transport-based processing
@@ -3475,7 +3595,7 @@ class NATS {
                 if (max_reconnect_attempts == -1 || attempts < max_reconnect_attempts) {
                     unsigned long current_time = NATSUtil::millis();
                     if (current_time - last_reconnect_attempt >= reconnect_delay_ms) {
-                        connect();
+                        open_connection();
                         schedule_reconnect();  // counts from the end of this attempt
                     }
                 }
