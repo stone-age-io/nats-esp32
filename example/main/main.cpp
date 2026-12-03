@@ -270,16 +270,18 @@ static void test_headers() {
     // Subscribe and check for headers
     nats->subscribe("test.headers", [](NATS::msg msg) {
         ESP_LOGI(TAG, "Received with headers - data: %.*s", msg.size, msg.data);
-        if (msg.headers != NULL && msg.header_size > 0) {
-            ESP_LOGI(TAG, "Headers: %.*s", msg.header_size, msg.headers);
-            headers_received = true;
+        char value[16];
+        if (NATSHeaders::get(msg.headers, msg.header_size, "X-Test", value, sizeof(value))) {
+            ESP_LOGI(TAG, "X-Test: %s", value);
+            headers_received = strcmp(value, "true") == 0;
         }
     });
     vTaskDelay(pdMS_TO_TICKS(100));
 
     // Publish with headers
-    const char* headers = "NATS/1.0\r\nX-Test: true\r\n\r\n";
-    nats->publish_with_headers("test.headers", headers, "test payload");
+    NATSHeaders headers;
+    headers.add("X-Test", "true");
+    nats->publish_with_headers("test.headers", headers.c_str(), "test payload");
 
     // Wait for message
     for (int i = 0; i < 50; i++) {

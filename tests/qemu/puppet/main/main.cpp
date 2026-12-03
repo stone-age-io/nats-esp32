@@ -11,6 +11,7 @@
 //   disconnect                          (stays closed: no reconnect)
 //   sub <subject>                       -> @ok <sid>
 //   pub <subject> <b64 data>
+//   hpub <subject> <header name> <b64 header value> <b64 data>
 //   request <subject> <b64 data> <timeout ms>
 //   flush                               (PING/PONG with the server)
 //   stat                                -> @ok heap_free=<n> sockets=<n>
@@ -240,6 +241,23 @@ static void cmd_pub(char* args) {
     out("@ok");
 }
 
+static void cmd_hpub(char* args) {
+    char* subject = strtok(args, " ");
+    char* name = strtok(NULL, " ");
+    char* value64 = strtok(NULL, " ");
+    char* data64 = strtok(NULL, " ");
+    if (nats == NULL || subject == NULL || name == NULL || value64 == NULL || data64 == NULL) { out("@err usage"); return; }
+    char* value = unb64(value64);
+    char* data = unb64(data64);
+    NATSHeaders h;
+    bool ok = value != NULL && data != NULL && h.add(name, value);
+    if (ok) nats->publish_with_headers(subject, h.c_str(), data);
+    free(value);
+    free(data);
+    if (ok) out("@ok");
+    else out("@err header");
+}
+
 static void cmd_request(char* args) {
     char* subject = strtok(args, " ");
     char* data64 = strtok(NULL, " ");
@@ -270,6 +288,7 @@ static void handle(char* line) {
     }
     else if (strcmp(line, "sub") == 0) cmd_sub(args);
     else if (strcmp(line, "pub") == 0) cmd_pub(args);
+    else if (strcmp(line, "hpub") == 0) cmd_hpub(args);
     else if (strcmp(line, "request") == 0) cmd_request(args);
     else if (strcmp(line, "stat") == 0) {
         out("@ok heap_free=%u sockets=%d", (unsigned)esp_get_free_heap_size(), open_sockets());

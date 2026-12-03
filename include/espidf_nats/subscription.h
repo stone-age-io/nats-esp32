@@ -2,6 +2,7 @@
 #define ESPIDF_NATS_SUBSCRIPTION_H
 
 #include "util.h"
+#include "headers.h"
 #include <functional>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>

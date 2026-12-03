@@ -28,6 +28,7 @@
  * - config.h: Configuration defines and constants
  * - util.h: Utility classes (Array, Queue, MillisTimer, RingBuffer)
  * - types.h: Type definitions (structs, enums, transport types)
+ * - headers.h: NATSHeaders, to build and read message headers
  * - subscription.h: Subscription management
  * - transport.h: Abstract transport interface
  * - ws_transport.h: WebSocket transport implementation (optional)

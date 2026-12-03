@@ -353,3 +353,31 @@ func TestInboxPrefix(t *testing.T) {
 		t.Fatal("dev2 subscribed to the device's inbox")
 	}
 }
+
+// Issue 2.4: headers built with NATSHeaders arrive as headers; one that would
+// inject a line is refused on the device.
+func TestPublishHeaders(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+
+	sub, err := peer.SubscribeSync("with.headers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.Flush()
+	d.must("hpub with.headers Nats-Msg-Id " + b64("order 123") + " " + b64("payload"))
+	m, err := sub.NextMsg(10 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Header.Get("Nats-Msg-Id"); got != "order 123" || string(m.Data) != "payload" {
+		t.Fatalf("header %q, data %q", got, m.Data)
+	}
+
+	if r := d.do("hpub with.headers X " + b64("a\r\nInjected: yes") + " " + b64("x")); !strings.HasPrefix(r, "@err") {
+		t.Fatalf("a header value with CRLF was accepted: %s", r)
+	}
+}

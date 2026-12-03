@@ -36,8 +36,8 @@ address. Nothing in this fork has yet been verified by hand on a board.
 | No responders (status 503) | Tested | `TestNoResponders` |
 | Request timeout | Unverified | |
 | Own inbox prefix (`set_inbox_prefix`), so a device can be allowed only its own replies | Tested | `TestInboxPrefix` |
-| Receiving headers (HMSG) | Tested, status line only | `TestNoResponders` |
-| Publishing headers (HPUB) | Unverified | |
+| Receiving headers (HMSG) | Tested, status line only; `NATSHeaders::get` unit tested | `TestNoResponders`, `tests/host/test_headers.cpp` |
+| Publishing headers (HPUB) with `NATSHeaders` | Tested | `TestPublishHeaders` |
 | Permissions violation reported, connection kept | Tested | `TestDeniedSubscription` |
 | TLS (STARTTLS) verified against a CA | Tested, TLS 1.3 | `TestTLS`, `TestTLSMessagesSentTogether` |
 | Mutual TLS | Tested | `TestMTLS` |
@@ -136,6 +136,7 @@ The library is modularized into separate headers for better maintainability and 
 - **`include/espidf_nats/config.h`** - Configuration defines, constants, and WebSocket settings
 - **`include/espidf_nats/util.h`** - Utility classes (Array, Queue, MillisTimer, RingBuffer)
 - **`include/espidf_nats/types.h`** - Type definitions (transport types, structs, enums)
+- **`include/espidf_nats/headers.h`** - `NATSHeaders`: build and read message headers
 - **`include/espidf_nats/subscription.h`** - Subscription management
 - **`include/espidf_nats/transport.h`** - Abstract transport interface
 - **`include/espidf_nats/ws_transport.h`** - WebSocket transport implementation (optional)
@@ -381,19 +382,29 @@ The library will automatically try all servers in the list and fail over to the 
 
 Publish and subscribe to messages with headers:
 
+`NATSHeaders` builds a header block and reads one, so nothing has to search
+the raw text:
+
 ```c
 // Publish with headers
-const char* headers = "Content-Type: application/json\r\nPriority: high\r\n\r\n";
-nats.publish_with_headers("orders", headers, "{\"id\":123}");
+NATSHeaders h;
+h.add("Content-Type", "application/json");   // false if it would inject a line or not fit
+h.add("Priority", "high");
+nats.publish_with_headers("orders", h.c_str(), "{\"id\":123}");
 
-// Subscribe - headers are available in the msg struct
+// Read them on receipt
 nats.subscribe("orders", [](NATS::msg e) {
-    if (e.headers != NULL) {
-        ESP_LOGI(TAG, "Headers: %.*s", e.header_size, e.headers);
+    char priority[16];
+    if (NATSHeaders::get(e.headers, e.header_size, "Priority", priority, sizeof(priority))) {
+        ESP_LOGI(TAG, "Priority: %s", priority);
     }
-    ESP_LOGI(TAG, "Data: %.*s", e.size, e.data);
+    // e.status is the status on the first line (503 = no responders), and
+    // NATSHeaders::description() reads the text after it.
 });
 ```
+
+A block holds at most `NATS_HEADERS_MAX` bytes (512); define it before the
+include to change that.
 
 ### Request with Timeout
 
@@ -773,6 +784,7 @@ Common configuration options can be customized by defining them before including
 ## Version History
 
 ### 2.0.0 (in progress)
+- **`NATSHeaders`** builds and reads header blocks; nothing searches raw header text.
 - **`set_inbox_prefix()`** replaces the compile-time `NATS_INBOX_PREFIX` per client, so each device can be allowed to subscribe to its own replies only.
 - **`on_disconnect` and `on_error` carry a reason.** `on_disconnect(reason, text)` and `on_error(code, text)`; `last_server_error()` is gone. `disconnect()` now keeps the client closed: it no longer reconnects by itself.
 - **Callbacks are `std::function`.** A handler can capture state or `this`. A message's pointers are valid only until the callback returns.

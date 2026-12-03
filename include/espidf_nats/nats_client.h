@@ -1613,7 +1613,7 @@ class NATS {
                     header_size,
                     data_buf,
                     data_size,
-                    parse_status(header_buf, header_size)
+                    NATSHeaders::status(header_buf, header_size)
                 };
                 metrics.msgs_received++;
                 metrics.bytes_received += total_size;
@@ -2161,19 +2161,6 @@ class NATS {
             }
 #endif
             using_mbedtls_directly = false;
-        }
-
-        // Status code from an HMSG header block ("NATS/1.0 503 ..."), or 0.
-        static int parse_status(const char* hdr, size_t len) {
-            const char* prefix = "NATS/1.0 ";
-            size_t plen = strlen(prefix);
-            if (hdr == NULL || len < plen + 3 || strncmp(hdr, prefix, plen) != 0) return 0;
-            int status = 0;
-            for (size_t i = plen; i < plen + 3; i++) {
-                if (hdr[i] < '0' || hdr[i] > '9') return 0;
-                status = status * 10 + (hdr[i] - '0');
-            }
-            return status;
         }
 
         // -ERR from the server. Permission and subject errors are reported and
@@ -3071,9 +3058,14 @@ class NATS {
             }
 
             if (msg_id != NULL) {
-                char headers[256];
-                snprintf(headers, sizeof(headers), "NATS/1.0\r\nNats-Msg-Id: %s\r\n\r\n", msg_id);
-                publish_with_headers(subject, headers, msg, inbox);
+                NATSHeaders headers;
+                if (!headers.add("Nats-Msg-Id", msg_id)) {
+                    last_error_code = NATS_ERR_INVALID_ARG;
+                    unsubscribe(sid);
+                    free(inbox);
+                    return -1;
+                }
+                publish_with_headers(subject, headers.c_str(), msg, inbox);
             } else {
                 publish(subject, msg, inbox);
             }
@@ -3202,7 +3194,8 @@ class NATS {
             char subject[256];
             snprintf(subject, sizeof(subject), "$KV.%s.%s", bucket, key);
 
-            const char* headers = "NATS/1.0\r\nKV-Operation: DEL\r\n\r\n";
+            NATSHeaders headers;
+            headers.add("KV-Operation", "DEL");
 
             char* inbox = generate_inbox_subject();
             if (inbox == NULL) return -1;
@@ -3213,7 +3206,7 @@ class NATS {
                 return -1;
             }
 
-            publish_with_headers(subject, headers, "", inbox);
+            publish_with_headers(subject, headers.c_str(), "", inbox);
             free(inbox);
             return sid;
         }
