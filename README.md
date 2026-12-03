@@ -28,6 +28,7 @@ address. Nothing in this fork has yet been verified by hand on a board.
 
 | Feature | Status | Checked by |
 |---|---|---|
+| Strings and certificates copied, caller may free its own | Tested | the puppet frees them right after construction, every scenario |
 | Connect over TCP, user and password | Tested | `TestPubSubRequest`, `TestBadPasswordRefused` |
 | Connected only once the server accepts CONNECT | Tested | `TestMTLS`, `TestBadPasswordRefused` |
 | Publish and subscribe | Tested | `TestPubSubRequest` |
@@ -784,6 +785,7 @@ Common configuration options can be customized by defining them before including
 ## Version History
 
 ### 2.0.0 (in progress)
+- **The client copies every string it keeps** (hostnames, credentials, certificates), so the caller can free its own after the call.
 - **`NATSHeaders`** builds and reads header blocks; nothing searches raw header text.
 - **`set_inbox_prefix()`** replaces the compile-time `NATS_INBOX_PREFIX` per client, so each device can be allowed to subscribe to its own replies only.
 - **`on_disconnect` and `on_error` carry a reason.** `on_disconnect(reason, text)` and `on_error(code, text)`; `last_server_error()` is gone. `disconnect()` now keeps the client closed: it no longer reconnects by itself.

@@ -118,6 +118,41 @@ class NATS {
         char server_error[256] = {};      // text of the last -ERR
         nats_disconnect_reason_t disconnect_reason = NATS_DISCONNECT_NETWORK;  // for the next close_connection()
         bool closed_by_app = false;       // disconnect() was called: process() does not reconnect
+        // Copies of the strings the client keeps (hostnames, credentials, PEMs),
+        // so a caller may free its own as soon as a call returns. Zeroed when
+        // freed. Auth copies are separate because set_auth() replaces them.
+        struct kept_t { char* p; size_t n; };
+        NATSUtil::Array<kept_t> kept;
+        NATSUtil::Array<kept_t> kept_auth;
+
+        static const char* keep_in(NATSUtil::Array<kept_t>& into, const char* s, size_t n) {
+            if (s == NULL) return NULL;
+            char* p = (char*)malloc(n + 1);
+            if (p == NULL) return NULL;
+            memcpy(p, s, n);
+            p[n] = '\0';
+            kept_t k = {p, n + 1};
+            into.push_back(k);
+            return p;
+        }
+        const char* keep(const char* s) { return s ? keep_in(kept, s, strlen(s)) : NULL; }
+
+        static void free_kept(NATSUtil::Array<kept_t>& from) {
+            for (size_t i = 0; i < from.size(); i++) {
+                NATSUtil::secure_zero(from[i].p, from[i].n);
+                free(from[i].p);
+            }
+            from.clear();
+        }
+
+        // tls_config was copied by value; now copy what its pointers point to.
+        void keep_tls() {
+            tls_config.ca_cert = keep_in(kept, tls_config.ca_cert, tls_config.ca_cert_len);
+            tls_config.client_cert = keep_in(kept, tls_config.client_cert, tls_config.client_cert_len);
+            tls_config.client_key = keep_in(kept, tls_config.client_key, tls_config.client_key_len);
+            tls_config.server_name = keep(tls_config.server_name);
+        }
+
         char inbox_prefix[64] = NATS_INBOX_PREFIX;  // ends with a dot; see set_inbox_prefix()
         bool awaiting_connect_pong = false;  // CONNECT and PING sent, no PONG yet
         bool draining;
@@ -175,12 +210,8 @@ class NATS {
          * @param pass Optional password for authentication
          * @param tls_cfg Optional TLS configuration
          *
-         * @note IMPORTANT - TLS Pointer Lifetime:
-         *       The tls_cfg struct is copied, but the pointers within it (ca_cert,
-         *       client_cert, client_key) are NOT deep-copied. The caller MUST ensure
-         *       that the data pointed to by these fields remains valid for the entire
-         *       lifetime of the NATS client object. Typically this means using static
-         *       const char[] arrays or embedding certificates in flash memory.
+         * @note Every string and certificate passed in is copied: the caller may
+         *       free its own as soon as the constructor returns.
          */
         NATS(const char* hostname,
                 int port = NATS_DEFAULT_PORT,
@@ -238,10 +269,13 @@ class NATS {
                     last_error_code = NATS_ERR_INVALID_ARG;
                     this->pass = NULL;  // Reject invalid password
                 }
-                nats_server_t server = {hostname, port, NATS_TRANSPORT_TCP, NULL};
+                this->user = keep(this->user);
+                this->pass = keep(this->pass);
+                nats_server_t server = {keep(hostname), port, NATS_TRANSPORT_TCP, NULL};
                 servers.push_back(server);
                 if (tls_cfg != NULL) {
                     tls_config = *tls_cfg;
+                    keep_tls();
                 } else {
                     memset(&tls_config, 0, sizeof(nats_tls_config_t));
                 }
@@ -280,12 +314,8 @@ class NATS {
          * @param pass Optional password for authentication
          * @param tls_cfg Optional TLS configuration
          *
-         * @note IMPORTANT - TLS Pointer Lifetime:
-         *       The tls_cfg struct is copied, but the pointers within it (ca_cert,
-         *       client_cert, client_key) are NOT deep-copied. The caller MUST ensure
-         *       that the data pointed to by these fields remains valid for the entire
-         *       lifetime of the NATS client object. Typically this means using static
-         *       const char[] arrays or embedding certificates in flash memory.
+         * @note Every string and certificate passed in is copied: the caller may
+         *       free its own as soon as the constructor returns.
          */
         NATS(const nats_server_t* server_list,
                 size_t server_count,
@@ -337,7 +367,10 @@ class NATS {
                             // Skip this server
                             continue;
                         }
-                        servers.push_back(server_list[i]);
+                        nats_server_t server = server_list[i];
+                        server.hostname = keep(server.hostname);
+                        server.ws_path = keep(server.ws_path);
+                        servers.push_back(server);
                     }
                     // Check if we added any valid servers
                     if (servers.size() == 0) {
@@ -364,8 +397,11 @@ class NATS {
                 if (server_count > 1) {
                     current_server_idx = NATSUtil::random(server_count);
                 }
+                this->user = keep(this->user);
+                this->pass = keep(this->pass);
                 if (tls_cfg != NULL) {
                     tls_config = *tls_cfg;
+                    keep_tls();
                 } else {
                     memset(&tls_config, 0, sizeof(nats_tls_config_t));
                 }
@@ -447,6 +483,9 @@ class NATS {
                     recv_mutex = NULL;
                 }
             }
+
+            free_kept(kept);
+            free_kept(kept_auth);
         }
 
         // ====================================================================
@@ -669,7 +708,12 @@ class NATS {
          */
         void set_auth(const nats_auth_config_t* config) {
             if (config != NULL) {
+                free_kept(kept_auth);
                 auth_config = *config;
+                auth_config.token = auth_config.token ? keep_in(kept_auth, auth_config.token, strlen(auth_config.token)) : NULL;
+                auth_config.jwt = auth_config.jwt ? keep_in(kept_auth, auth_config.jwt, strlen(auth_config.jwt)) : NULL;
+                auth_config.nkey_seed = auth_config.nkey_seed ? keep_in(kept_auth, auth_config.nkey_seed, strlen(auth_config.nkey_seed)) : NULL;
+                auth_config.nkey_public = auth_config.nkey_public ? keep_in(kept_auth, auth_config.nkey_public, strlen(auth_config.nkey_public)) : NULL;
                 // Set legacy user/pass if using that method
                 if (config->method == NATS_AUTH_USER_PASS) {
                     // user and pass are already set via constructor

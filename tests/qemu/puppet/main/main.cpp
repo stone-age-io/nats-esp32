@@ -53,8 +53,8 @@ static const size_t LINE_MAX_LEN = 12288;
 static QueueHandle_t lines;  // char* lines from the serial reader task
 static NATS* nats = NULL;
 
-// Decoded connect options. The client keeps pointers into these, so they live
-// until the next connect: the hostname too, which a reconnect reads again.
+// Decoded connect options. They are overwritten and freed as soon as the
+// client is constructed: the client must have copied what it keeps (2.5).
 static char* opt_host = NULL;
 static char* opt_user = NULL;
 static char* opt_pass = NULL;
@@ -146,7 +146,10 @@ static int open_sockets() {
 }
 
 static void replace(char** slot, char* value) {
-    free(*slot);
+    if (*slot != NULL) {
+        memset(*slot, 0xA5, strlen(*slot));  // so a kept pointer reads garbage
+        free(*slot);
+    }
     *slot = value;
 }
 
@@ -207,6 +210,14 @@ static void cmd_connect(char* args) {
         nats = NULL;
     }
     nats = new NATS(opt_host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL);
+    replace(&opt_host, NULL);
+    replace(&opt_user, NULL);
+    replace(&opt_pass, NULL);
+    replace(&opt_ca, NULL);
+    replace(&opt_cert, NULL);
+    replace(&opt_key, NULL);
+    replace(&opt_name, NULL);
+    tls = {};
     nats->on_connect = on_connect;
     nats->on_disconnect = on_disconnect;
     nats->on_error = on_error;
