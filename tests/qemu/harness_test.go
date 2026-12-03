@@ -216,6 +216,7 @@ type device struct {
 
 	mu         sync.Mutex
 	transcript []string
+	repeats    int
 }
 
 // bootDevice starts the puppet in QEMU and waits until its network is up.
@@ -252,9 +253,7 @@ func bootDevice(t *testing.T) *device {
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
 		for sc.Scan() {
 			line := strings.TrimRight(sc.Text(), "\r")
-			d.mu.Lock()
-			d.transcript = append(d.transcript, line)
-			d.mu.Unlock()
+			d.record(line)
 			switch {
 			case strings.HasPrefix(line, "@event "):
 				d.events <- strings.TrimPrefix(line, "@event ")
@@ -283,6 +282,33 @@ func bootDevice(t *testing.T) *device {
 		t.Fatalf("device did not boot: %q", got)
 	}
 	return d
+}
+
+// record keeps a line of serial output for the failure report, collapsing
+// runs of the same log line (timestamps aside) into one with a count.
+func (d *device) record(line string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := len(d.transcript)
+	if n > 0 && withoutTimestamp(d.transcript[n-1]) == withoutTimestamp(line) {
+		d.repeats++
+		return
+	}
+	if d.repeats > 0 {
+		d.transcript = append(d.transcript, fmt.Sprintf("        [previous line repeated %d more times]", d.repeats))
+		d.repeats = 0
+	}
+	d.transcript = append(d.transcript, line)
+}
+
+// withoutTimestamp drops the "E (12345) " prefix of an ESP-IDF log line.
+func withoutTimestamp(line string) string {
+	if len(line) > 3 && line[1] == 0x20 && line[2] == 0x28 {
+		if i := strings.Index(line, ") "); i > 0 {
+			return line[:1] + line[i+1:]
+		}
+	}
+	return line
 }
 
 func (d *device) reply(within time.Duration) string {
@@ -314,12 +340,16 @@ func (d *device) must(line string) string {
 }
 
 // event waits for the next event starting with prefix, skipping others.
+// "connected" is skipped unless asked for: every connect produces one.
 func (d *device) event(prefix string, within time.Duration) string {
 	d.t.Helper()
 	deadline := time.After(within)
 	for {
 		select {
 		case e := <-d.events:
+			if e == "connected" && prefix != "connected" {
+				continue
+			}
 			if strings.HasPrefix(e, prefix) {
 				return e
 			}

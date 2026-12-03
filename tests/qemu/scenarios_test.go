@@ -127,13 +127,10 @@ func TestNoResponders(t *testing.T) {
 	d.must(connectArgs(s))
 
 	d.must("request nobody.home " + b64("anyone?") + " 5000")
-	select {
-	case e := <-d.events:
-		if e != "noresponders" {
-			t.Fatalf("want a noresponders event, got: %s", e)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("no event within 2s: the request is waiting for its timeout")
+	// The first outcome must be no-responders: not a reply, and not a timeout
+	// five seconds later.
+	if e := d.event("", 2*time.Second); e != "noresponders" {
+		t.Fatalf("want a noresponders event, got: %s", e)
 	}
 }
 
