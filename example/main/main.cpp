@@ -5,16 +5,18 @@
  * - Basic pub/sub
  * - Request/Reply
  * - Headers (HPUB/HMSG)
- * - JetStream (streams, consumers, pull, ACK)
- * - Key-Value Store
- * - Object Store
- * - Ordered Consumers
- * - Fetch Operations
- * - Direct Get
- * - Consumer Pause
- * - Account Info
+ * - JetStream publish with ACK, fetch from a pull consumer
+ * - Key-Value put and get
  * - Connection Metrics
  * - WebSocket Transport (ws:// and wss://)
+ *
+ * Devices do not create streams, consumers or buckets: an admin does, once.
+ * The JetStream and KV tests expect these to exist:
+ *
+ *   nats stream add TEST_STREAM --subjects "test.js.>" --storage memory --defaults
+ *   nats consumer add TEST_STREAM test_consumer --pull --ack explicit --defaults
+ *   nats kv add test_config --storage memory
+ *   nats stream add WS_TEST_STREAM --subjects "ws.js.>" --storage memory --defaults   # WebSocket tests only
  */
 
 #include <string.h>
@@ -57,10 +59,9 @@ static const char ca_cert[] =
 
 // Test control - Enable tests as needed
 #define RUN_BASIC_TESTS        1   // Basic pub/sub, request/reply, headers
-#define RUN_JETSTREAM_TESTS    1   // JetStream streams, consumers, pull
-#define RUN_KV_TESTS           1   // Key-Value store (requires JetStream)
-#define RUN_OBJECT_TESTS       1   // Object store (requires JetStream)
-#define RUN_ADVANCED_TESTS     1   // Ordered consumers, account info, metrics, reconnection
+#define RUN_JETSTREAM_TESTS    1   // JetStream publish and fetch (needs TEST_STREAM)
+#define RUN_KV_TESTS           1   // Key-Value put and get (needs test_config)
+#define RUN_ADVANCED_TESTS     1   // Metrics, reconnection
 
 // WebSocket Tests - Set to 1 and update WEBSOCKET_SERVER_IP to test
 // Requires: esp_websocket_client component (add to idf_component.yml)
@@ -248,46 +249,6 @@ static void test_headers() {
 // JETSTREAM TESTS
 // ============================================================================
 
-static volatile bool stream_created = false;
-static void test_jetstream_stream() {
-    TEST_START("JetStream Stream Create");
-
-    const char* subjects[] = {"test.js.>", NULL};
-    jetstream_stream_config_t config = {
-        .name = "TEST_STREAM",
-        .subjects = subjects,
-        .max_msgs = 1000,
-        .max_bytes = 1048576,
-        .max_age = 3600000000000LL,  // 1 hour
-        .max_msg_size = 1024,
-        .storage = "memory",
-        .replicas = 1,
-        .discard_new = false
-    };
-
-    stream_created = false;
-    nats->jetstream_stream_create(&config,
-        [](NATS::msg msg) {
-            ESP_LOGI(TAG, "Stream response: %.*s", msg.size, msg.data);
-            stream_created = true;
-        },
-        []() { ESP_LOGW(TAG, "Stream create timeout"); },
-        5000
-    );
-
-    for (int i = 0; i < 100; i++) {
-        nats->process();
-        if (stream_created) break;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-
-    if (stream_created) {
-        TEST_PASS("JetStream Stream Create");
-    } else {
-        TEST_FAIL("JetStream Stream Create");
-    }
-}
-
 static volatile bool js_published = false;
 static void test_jetstream_publish() {
     TEST_START("JetStream Publish with ACK");
@@ -316,113 +277,41 @@ static void test_jetstream_publish() {
     }
 }
 
-static volatile bool consumer_created = false;
-static void test_jetstream_consumer() {
-    TEST_START("JetStream Consumer Create");
+static volatile int messages_fetched = 0;
+static void test_jetstream_fetch() {
+    TEST_START("JetStream Fetch");
 
-    jetstream_consumer_config_t config = {
-        .stream_name = "TEST_STREAM",
-        .durable_name = "test_consumer",
-        .filter_subject = "test.js.>",
-        .deliver_all = true,
-        .ack_policy = "explicit",
-        .ack_wait = 30000000000LL,  // 30 seconds
-        .max_deliver = 3,
-        .replay_policy = "instant",
-        .ordered = false
-    };
+    jetstream_fetch_request_t req = {};
+    req.batch = 10;
+    req.expires = 2000000000LL;  // 2 seconds, in nanoseconds
 
-    consumer_created = false;
-    nats->jetstream_consumer_create(&config,
+    messages_fetched = 0;
+    nats->jetstream_fetch("TEST_STREAM", "test_consumer", &req,
         [](NATS::msg msg) {
-            ESP_LOGI(TAG, "Consumer response: %.*s", msg.size, msg.data);
-            consumer_created = true;
+            ESP_LOGI(TAG, "Fetched message: %.*s", msg.size, msg.data);
+            messages_fetched = messages_fetched + 1;  // Avoid deprecated volatile++
+            nats->jetstream_ack(msg.reply);
         },
-        []() { ESP_LOGW(TAG, "Consumer create timeout"); },
+        []() { ESP_LOGW(TAG, "Fetch timeout"); },
         5000
     );
 
-    for (int i = 0; i < 100; i++) {
-        nats->process();
-        if (consumer_created) break;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-
-    if (consumer_created) {
-        TEST_PASS("JetStream Consumer Create");
-    } else {
-        TEST_FAIL("JetStream Consumer Create");
-    }
-}
-
-static volatile int messages_pulled = 0;
-static void test_jetstream_pull() {
-    TEST_START("JetStream Pull");
-
-    messages_pulled = 0;
-    nats->jetstream_pull("TEST_STREAM", "test_consumer", 10,
-        [](NATS::msg msg) {
-            ESP_LOGI(TAG, "Pulled message: %.*s", msg.size, msg.data);
-            messages_pulled = messages_pulled + 1;  // Avoid deprecated volatile++
-            nats->jetstream_ack(msg.reply);  // Acknowledge
-        },
-        []() { ESP_LOGW(TAG, "Pull timeout (expected if no messages)"); },
-        5000
-    );
-
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < 60; i++) {
         nats->process();
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 
-    if (messages_pulled > 0) {
-        TEST_PASS("JetStream Pull");
+    // test_jetstream_publish just stored a message, so there is one to fetch.
+    if (messages_fetched > 0) {
+        TEST_PASS("JetStream Fetch");
     } else {
-        ESP_LOGW(TAG, "⚠️  JetStream Pull - no messages (may be expected)");
+        TEST_FAIL("JetStream Fetch");
     }
 }
 
 // ============================================================================
 // KEY-VALUE STORE TESTS
 // ============================================================================
-
-static volatile bool kv_created = false;
-static void test_kv_create() {
-    TEST_START("KV Bucket Create");
-
-    kv_config_t config = {
-        .bucket = "test_config",
-        .description = "Test configuration bucket",
-        .max_value_size = 1024,
-        .history = 5,
-        .ttl = 0,
-        .storage = "memory",
-        .replicas = 1,
-        .max_bytes = 1048576
-    };
-
-    kv_created = false;
-    nats->kv_create_bucket(&config,
-        [](NATS::msg msg) {
-            ESP_LOGI(TAG, "KV bucket response: %.*s", msg.size, msg.data);
-            kv_created = true;
-        },
-        []() { ESP_LOGW(TAG, "KV create timeout"); },
-        5000
-    );
-
-    for (int i = 0; i < 100; i++) {
-        nats->process();
-        if (kv_created) break;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-
-    if (kv_created) {
-        TEST_PASS("KV Bucket Create");
-    } else {
-        TEST_FAIL("KV Bucket Create");
-    }
-}
 
 static volatile bool kv_put_done = false;
 static void test_kv_put() {
@@ -479,173 +368,8 @@ static void test_kv_get() {
 }
 
 // ============================================================================
-// OBJECT STORE TESTS
-// ============================================================================
-
-static volatile bool obj_bucket_created = false;
-static void test_obj_create_bucket() {
-    TEST_START("Object Store Bucket Create");
-
-    object_store_config_t config = {
-        .bucket = "test_firmware",
-        .description = "Test firmware bucket",
-        .ttl = 0,
-        .storage = "memory",
-        .replicas = 1,
-        .max_bytes = 10485760,  // 10 MB
-        .compressed = false
-    };
-
-    obj_bucket_created = false;
-    nats->obj_create_bucket(&config,
-        [](NATS::msg msg) {
-            ESP_LOGI(TAG, "Object bucket response: %.*s", msg.size, msg.data);
-            obj_bucket_created = true;
-        },
-        []() { ESP_LOGW(TAG, "Object bucket create timeout"); },
-        5000
-    );
-
-    for (int i = 0; i < 100; i++) {
-        nats->process();
-        if (obj_bucket_created) break;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-
-    if (obj_bucket_created) {
-        TEST_PASS("Object Bucket Create");
-    } else {
-        TEST_FAIL("Object Bucket Create");
-    }
-}
-
-static volatile bool obj_put_done = false;
-static void test_obj_put() {
-    TEST_START("Object Store Put");
-
-    // Create test data (250 KB to test chunking)
-    const size_t data_size = 250000;
-    uint8_t* test_data = (uint8_t*)malloc(data_size);
-    if (test_data == NULL) {
-        TEST_FAIL("Object Put - malloc failed");
-        return;
-    }
-
-    // Fill with test pattern
-    for (size_t i = 0; i < data_size; i++) {
-        test_data[i] = (uint8_t)(i % 256);
-    }
-
-    obj_put_done = false;
-    nats->obj_put("test_firmware", "test_file.bin", test_data, data_size,
-        "Test firmware file",
-        [](NATS::msg msg) {
-            ESP_LOGI(TAG, "Object put ACK: %.*s", msg.size, msg.data);
-            obj_put_done = true;
-        },
-        []() { ESP_LOGW(TAG, "Object put timeout"); },
-        15000  // 15 second timeout for large upload
-    );
-
-    for (int i = 0; i < 300; i++) {
-        nats->process();
-        if (obj_put_done) break;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-
-    free(test_data);
-
-    if (obj_put_done) {
-        TEST_PASS("Object Put (250 KB with chunking)");
-    } else {
-        TEST_FAIL("Object Put");
-    }
-}
-
-static volatile bool obj_info_done = false;
-static void test_obj_get_info() {
-    TEST_START("Object Store Get Info");
-
-    obj_info_done = false;
-    nats->obj_get_info("test_firmware", "test_file.bin",
-        [](NATS::msg msg) {
-            ESP_LOGI(TAG, "Object info: %.*s", msg.size, msg.data);
-            obj_info_done = true;
-        },
-        []() { ESP_LOGW(TAG, "Object info timeout"); },
-        5000
-    );
-
-    for (int i = 0; i < 100; i++) {
-        nats->process();
-        if (obj_info_done) break;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-
-    if (obj_info_done) {
-        TEST_PASS("Object Get Info");
-    } else {
-        TEST_FAIL("Object Get Info");
-    }
-}
-
-// ============================================================================
 // ADVANCED TESTS
 // ============================================================================
-
-static volatile bool ordered_created = false;
-static void test_ordered_consumer() {
-    TEST_START("Ordered Consumer");
-
-    ordered_created = false;
-    nats->jetstream_consumer_create_ordered("TEST_STREAM", "test.js.>",
-        [](NATS::msg msg) {
-            ESP_LOGI(TAG, "Ordered consumer response: %.*s", msg.size, msg.data);
-            ordered_created = true;
-        },
-        []() { ESP_LOGW(TAG, "Ordered consumer timeout"); },
-        5000
-    );
-
-    for (int i = 0; i < 100; i++) {
-        nats->process();
-        if (ordered_created) break;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-
-    if (ordered_created) {
-        TEST_PASS("Ordered Consumer");
-    } else {
-        TEST_FAIL("Ordered Consumer");
-    }
-}
-
-static volatile bool account_info_received = false;
-static void test_account_info() {
-    TEST_START("JetStream Account Info");
-
-    account_info_received = false;
-    nats->jetstream_account_info(
-        [](NATS::msg msg) {
-            ESP_LOGI(TAG, "Account info: %.*s", msg.size, msg.data);
-            account_info_received = true;
-        },
-        []() { ESP_LOGW(TAG, "Account info timeout"); },
-        5000
-    );
-
-    for (int i = 0; i < 100; i++) {
-        nats->process();
-        if (account_info_received) break;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-
-    if (account_info_received) {
-        TEST_PASS("Account Info");
-    } else {
-        TEST_FAIL("Account Info");
-    }
-}
 
 static void test_connection_metrics() {
     TEST_START("Connection Metrics");
@@ -742,7 +466,6 @@ static NATS* ws_nats = NULL;
 static volatile bool ws_pubsub_received = false;
 static volatile bool ws_request_replied = false;
 static volatile bool ws_jetstream_ack = false;
-static volatile bool ws_stream_ok = false;  // Static for callback (can't use lambda capture)
 
 static void ws_pubsub_callback(NATS::msg msg) {
     ESP_LOGI(TAG, "[WS] Received: %.*s", msg.size, msg.data);
@@ -803,40 +526,6 @@ static void test_websocket_request_reply() {
 
 static void test_websocket_jetstream() {
     TEST_START("WebSocket JetStream Publish");
-
-    // Create stream for WebSocket tests
-    const char* subjects[] = {"ws.js.>", NULL};
-    jetstream_stream_config_t config = {
-        .name = "WS_TEST_STREAM",
-        .subjects = subjects,
-        .max_msgs = 100,
-        .max_bytes = 1048576,
-        .max_age = 3600000000000LL,
-        .max_msg_size = 1024,
-        .storage = "memory",
-        .replicas = 1,
-        .discard_new = false
-    };
-
-    ws_stream_ok = false;
-    ws_nats->jetstream_stream_create(&config,
-        [](NATS::msg msg) {
-            ESP_LOGI(TAG, "[WS] Stream response: %.*s", msg.size, msg.data);
-            ws_stream_ok = true;
-        },
-        []() { ESP_LOGW(TAG, "[WS] Stream create timeout"); },
-        5000
-    );
-
-    for (int i = 0; i < 100; i++) {
-        ws_nats->process();
-        if (ws_stream_ok) break;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-
-    if (!ws_stream_ok) {
-        ESP_LOGW(TAG, "WebSocket JetStream Stream Create failed (may already exist)");
-    }
 
     // Publish with ACK
     ws_jetstream_ack = false;
@@ -1032,25 +721,16 @@ static void nats_test_task(void* arg)
     // Run JetStream tests
     #if RUN_JETSTREAM_TESTS
     ESP_LOGI(TAG, "\n========== JETSTREAM FEATURES ==========");
-    test_jetstream_stream();
-    vTaskDelay(pdMS_TO_TICKS(500));
-
     test_jetstream_publish();
     vTaskDelay(pdMS_TO_TICKS(500));
 
-    test_jetstream_consumer();
-    vTaskDelay(pdMS_TO_TICKS(500));
-
-    test_jetstream_pull();
+    test_jetstream_fetch();
     vTaskDelay(pdMS_TO_TICKS(500));
     #endif
 
     // Run KV tests
     #if RUN_KV_TESTS
     ESP_LOGI(TAG, "\n========== KEY-VALUE STORE ==========");
-    test_kv_create();
-    vTaskDelay(pdMS_TO_TICKS(500));
-
     test_kv_put();
     vTaskDelay(pdMS_TO_TICKS(500));
 
@@ -1058,28 +738,9 @@ static void nats_test_task(void* arg)
     vTaskDelay(pdMS_TO_TICKS(500));
     #endif
 
-    // Run Object Store tests
-    #if RUN_OBJECT_TESTS
-    ESP_LOGI(TAG, "\n========== OBJECT STORE ==========");
-    test_obj_create_bucket();
-    vTaskDelay(pdMS_TO_TICKS(500));
-
-    test_obj_put();
-    vTaskDelay(pdMS_TO_TICKS(500));
-
-    test_obj_get_info();
-    vTaskDelay(pdMS_TO_TICKS(500));
-    #endif
-
     // Run advanced tests
     #if RUN_ADVANCED_TESTS
     ESP_LOGI(TAG, "\n========== ADVANCED FEATURES ==========");
-    test_ordered_consumer();
-    vTaskDelay(pdMS_TO_TICKS(500));
-
-    test_account_info();
-    vTaskDelay(pdMS_TO_TICKS(500));
-
     test_connection_metrics();
     vTaskDelay(pdMS_TO_TICKS(500));
 

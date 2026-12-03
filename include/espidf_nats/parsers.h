@@ -1,6 +1,6 @@
 /**
  * @file parsers.h
- * @brief Typed response parsers for JetStream and Object Store
+ * @brief Typed response parsers for JetStream
  *
  * Helper functions to parse raw NATS message payloads into typed structs.
  * Uses cJSON (included with ESP-IDF) for robust JSON parsing.
@@ -80,121 +80,6 @@ namespace NATSParsers {
             cJSON* d = cJSON_GetObjectItemCaseSensitive(root, "duplicate");
             *duplicate = cJSON_IsTrue(d);
         }
-
-        cJSON_Delete(root);
-        return true;
-    }
-
-    /**
-     * Parse a JetStream account info response
-     *
-     * @param data Raw message data (JSON string)
-     * @param size Size of data
-     * @param info Output struct
-     * @return true on success
-     */
-    inline bool parse_account_info(const char* data, int size,
-                                   jetstream_account_info_t* info) {
-        if (data == NULL || size <= 0 || info == NULL) return false;
-        memset(info, 0, sizeof(jetstream_account_info_t));
-
-        char* json_str = (char*)malloc(size + 1);
-        if (json_str == NULL) return false;
-        memcpy(json_str, data, size);
-        json_str[size] = '\0';
-
-        cJSON* root = cJSON_Parse(json_str);
-        free(json_str);
-        if (root == NULL) return false;
-
-        // Check for error
-        if (cJSON_GetObjectItemCaseSensitive(root, "error") != NULL) {
-            cJSON_Delete(root);
-            return false;
-        }
-
-        cJSON* item;
-        item = cJSON_GetObjectItemCaseSensitive(root, "memory");
-        if (cJSON_IsNumber(item)) info->memory = (int64_t)item->valuedouble;
-
-        item = cJSON_GetObjectItemCaseSensitive(root, "storage");
-        if (cJSON_IsNumber(item)) info->storage = (int64_t)item->valuedouble;
-
-        item = cJSON_GetObjectItemCaseSensitive(root, "streams");
-        if (cJSON_IsNumber(item)) info->streams = (int64_t)item->valuedouble;
-
-        item = cJSON_GetObjectItemCaseSensitive(root, "consumers");
-        if (cJSON_IsNumber(item)) info->consumers = (int64_t)item->valuedouble;
-
-        // Parse limits
-        cJSON* limits = cJSON_GetObjectItemCaseSensitive(root, "limits");
-        if (limits != NULL) {
-            item = cJSON_GetObjectItemCaseSensitive(limits, "max_memory");
-            if (cJSON_IsNumber(item)) info->memory_max = (int64_t)item->valuedouble;
-
-            item = cJSON_GetObjectItemCaseSensitive(limits, "max_storage");
-            if (cJSON_IsNumber(item)) info->storage_max = (int64_t)item->valuedouble;
-
-            item = cJSON_GetObjectItemCaseSensitive(limits, "max_streams");
-            if (cJSON_IsNumber(item)) info->streams_max = (int64_t)item->valuedouble;
-
-            item = cJSON_GetObjectItemCaseSensitive(limits, "max_consumers");
-            if (cJSON_IsNumber(item)) info->consumers_max = (int64_t)item->valuedouble;
-        }
-
-        cJSON_Delete(root);
-        return true;
-    }
-
-    /**
-     * Parse object store metadata
-     *
-     * @note Caller must free() the string fields (name, description, digest)
-     *
-     * @param data Raw message data (JSON string)
-     * @param size Size of data
-     * @param meta Output struct
-     * @return true on success
-     */
-    inline bool parse_object_meta(const char* data, int size,
-                                  object_meta_t* meta) {
-        if (data == NULL || size <= 0 || meta == NULL) return false;
-        memset(meta, 0, sizeof(object_meta_t));
-
-        char* json_str = (char*)malloc(size + 1);
-        if (json_str == NULL) return false;
-        memcpy(json_str, data, size);
-        json_str[size] = '\0';
-
-        cJSON* root = cJSON_Parse(json_str);
-        free(json_str);
-        if (root == NULL) return false;
-
-        // Check for error response
-        cJSON* error_obj = cJSON_GetObjectItemCaseSensitive(root, "error");
-        if (error_obj != NULL) {
-            cJSON_Delete(root);
-            return false;
-        }
-
-        cJSON* item;
-        item = cJSON_GetObjectItemCaseSensitive(root, "name");
-        if (cJSON_IsString(item)) meta->name = strdup(item->valuestring);
-
-        item = cJSON_GetObjectItemCaseSensitive(root, "description");
-        if (cJSON_IsString(item)) meta->description = strdup(item->valuestring);
-
-        item = cJSON_GetObjectItemCaseSensitive(root, "size");
-        if (cJSON_IsNumber(item)) meta->size = (size_t)item->valuedouble;
-
-        item = cJSON_GetObjectItemCaseSensitive(root, "chunks");
-        if (cJSON_IsNumber(item)) meta->chunks = (uint64_t)item->valuedouble;
-
-        item = cJSON_GetObjectItemCaseSensitive(root, "digest");
-        if (cJSON_IsString(item)) meta->digest = strdup(item->valuestring);
-
-        item = cJSON_GetObjectItemCaseSensitive(root, "mtime");
-        if (cJSON_IsNumber(item)) meta->mtime = (uint64_t)item->valuedouble;
 
         cJSON_Delete(root);
         return true;

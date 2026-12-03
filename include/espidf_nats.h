@@ -15,14 +15,9 @@
  * - NATS 2.0 Headers support (HPUB/HMSG)
  * - Request timeouts - Prevent hanging requests
  * - Async/non-blocking API
- * - Comprehensive JetStream support (streams, consumers, pull, ACK controls, deduplication)
- * - Key-Value Store (distributed config/state with revision history, TTL, watchers)
- * - Object Store (large binary storage with automatic 128KB chunking)
- * - Ordered Consumers (guaranteed in-order delivery)
- * - Fetch Operations (efficient batch message retrieval)
- * - Direct Get (low-latency message retrieval)
- * - Consumer Pause (flow control and resource management)
- * - Account Info (quota and resource monitoring)
+ * - JetStream: publish with ack; fetch, ack and nak on a pull consumer
+ * - Key-Value: get, put, delete and watch on an existing bucket
+ *   (streams, consumers and buckets are set up by an admin, not by devices)
  * - Connection metrics tracking
  * - Detailed error codes
  * - Message buffering for offline support

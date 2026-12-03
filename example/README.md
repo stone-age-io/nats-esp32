@@ -250,6 +250,14 @@ nats-test-app/
 make nats-jetstream && make flash-monitor
 ```
 
+The device does not create streams, consumers or buckets. Before flashing, create the ones the tests use (the `nats` CLI commands are at the top of `main/main.cpp`):
+
+```bash
+nats -s nats://localhost:4223 stream add TEST_STREAM --subjects "test.js.>" --storage memory --defaults
+nats -s nats://localhost:4223 consumer add TEST_STREAM test_consumer --pull --ack explicit --defaults
+nats -s nats://localhost:4223 kv add test_config --storage memory
+```
+
 ### Test WebSocket (ws://)
 1. Update `WEBSOCKET_SERVER_IP` in `main/main.cpp` to your server IP
 2. Set `RUN_WEBSOCKET_TESTS 1` in `main/main.cpp`

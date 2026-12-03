@@ -26,18 +26,15 @@ An ESP-IDF and FreeRTOS C++ client for [NATS](https://nats.io).
 - **NATS 2.0 Headers** - Publish and receive messages with headers (HPUB/HMSG)
 - **Request timeouts** - Prevent hanging requests with configurable timeouts
 - **Async/non-blocking API** - connect_async() for better FreeRTOS integration
-- **Comprehensive JetStream support** - Streams, consumers, pull-based delivery, message deduplication, and ACK controls
-- **Key-Value Store** - Distributed configuration and state management with revision history, TTL, and watchers
-- **Object Store** - Large binary storage (firmware, logs, images) with automatic 128KB chunking
-- **Ordered Consumers** - Guaranteed in-order message delivery for sequential processing
-- **Fetch Operations** - Efficient batch message retrieval with configurable limits and heartbeats
-- **Direct Get** - Low-latency JetStream message retrieval bypassing stream leader
-- **Consumer Pause** - Temporary flow control for resource management and maintenance windows
-- **Account Info** - Monitor JetStream resource usage and quotas
+- **JetStream** - Publish with ACK and deduplication; fetch, ack, nak and delayed ack on a pull consumer
+- **Key-Value Store** - Get, put, delete and watch on an existing bucket
+
+Streams, consumers and buckets are created by an admin (for example with the `nats` CLI), not by devices: the client has no API for creating, changing or deleting them.
+
 - **Connection metrics** - Track messages/bytes sent/received, reconnections, and uptime
 - **Error handling** - Detailed error codes with last_error() for diagnostics
 - **Message buffering** - Automatic offline message queuing and replay on reconnect
-- **Exponential backoff** - Smart reconnection delays (1s, 2s, 4s, 8s, 16s, 30s max)
+- **Exponential backoff with jitter** - Reconnect delays are random, up to a cap that doubles from 1s to 30s
 - **Flush and drain** - Graceful shutdown with pending message delivery guarantees
 
 ## Compatibility
@@ -112,6 +109,7 @@ The library is modularized into separate headers for better maintainability and 
 - **`include/espidf_nats/subscription.h`** - Subscription management
 - **`include/espidf_nats/transport.h`** - Abstract transport interface
 - **`include/espidf_nats/ws_transport.h`** - WebSocket transport implementation (optional)
+- **`include/espidf_nats/parsers.h`** - Parsers for JetStream publish acks and error responses
 - **`include/espidf_nats/nats_client.h`** - Main NATS client class
 
 Simply `#include "espidf_nats.h"` in your code - all modules are included automatically.
@@ -406,34 +404,7 @@ while (1) {
 
 ### JetStream Support
 
-Comprehensive JetStream support for guaranteed message delivery, persistence, and advanced streaming patterns.
-
-#### Creating Streams
-
-```c
-const char* subjects[] = {"orders.*", "inventory.*", NULL};
-
-jetstream_stream_config_t stream_config = {
-    .name = "ORDERS",
-    .subjects = subjects,
-    .max_msgs = 10000,
-    .max_bytes = 10485760,  // 10 MB
-    .max_age = 86400000000000LL,  // 24 hours in nanoseconds
-    .max_msg_size = 1048576,  // 1 MB
-    .storage = "file",
-    .replicas = 1,
-    .discard_new = false
-};
-
-nats.jetstream_stream_create(
-    &stream_config,
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Stream created: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout creating stream"); },
-    5000
-);
-```
+Publish to a stream and consume from a pull consumer. The stream and the consumer must already exist.
 
 #### Publishing with Acknowledgment
 
@@ -462,57 +433,6 @@ nats.jetstream_publish(
 );
 ```
 
-#### Creating Consumers
-
-```c
-jetstream_consumer_config_t consumer_config = {
-    .stream_name = "ORDERS",
-    .durable_name = "order-processor",
-    .filter_subject = "orders.new",
-    .deliver_all = true,
-    .ack_policy = "explicit",
-    .ack_wait = 30000000000LL,  // 30 seconds in nanoseconds
-    .max_deliver = 3,
-    .replay_policy = "instant"
-};
-
-nats.jetstream_consumer_create(
-    &consumer_config,
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Consumer created: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout creating consumer"); },
-    5000
-);
-```
-
-#### Pull-Based Message Consumption
-
-```c
-// Pull batch of messages from consumer
-nats.jetstream_pull(
-    "ORDERS",                  // stream name
-    "order-processor",         // consumer name
-    10,                        // batch size
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Received: %.*s", e.size, e.data);
-
-        // Process message...
-
-        // Acknowledge successful processing
-        nats.jetstream_ack(e.reply);
-
-        // Or negative acknowledge to redeliver
-        // nats.jetstream_nak(e.reply);
-
-        // Or delay redelivery by 5 seconds
-        // nats.jetstream_ack_delay(e.reply, 5000);
-    },
-    []() { ESP_LOGW(TAG, "Pull timeout"); },
-    5000
-);
-```
-
 #### Message Acknowledgment
 
 ```c
@@ -529,69 +449,9 @@ nats.subscribe("orders.new", [](NATS::msg e) {
 });
 ```
 
-#### Stream Management
+#### Fetching Messages
 
-```c
-// Get stream information
-nats.jetstream_stream_info(
-    "ORDERS",
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Stream info: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-
-// Delete stream
-nats.jetstream_stream_delete(
-    "ORDERS",
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Stream deleted: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-
-// Delete consumer
-nats.jetstream_consumer_delete(
-    "ORDERS",
-    "order-processor",
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Consumer deleted: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
-
-## Advanced JetStream Features
-
-### Ordered Consumers
-
-Guaranteed in-order message delivery for sequential processing:
-
-```c
-// Create ordered consumer (simplified API)
-nats.jetstream_consumer_create_ordered(
-    "ORDERS",           // stream name
-    "orders.new",       // filter subject (optional)
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Consumer created: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
-
-**Features:**
-- Ephemeral consumers (no durable name)
-- Server-side flow control and heartbeats
-- Guaranteed in-order delivery
-- Perfect for sequential command execution, firmware updates, time-series data
-
-### Fetch Operations
-
-Efficient batch message retrieval:
+Fetch a batch from a pull consumer:
 
 ```c
 // Configure fetch request
@@ -617,62 +477,9 @@ nats.jetstream_fetch(
 );
 ```
 
-**Benefits:**
-- More efficient than individual pulls
-- Reduces protocol overhead
-- Configurable batch size, byte limits, and heartbeats
-- Ideal for batch processing queued messages
-
-### Account Information
-
-Monitor JetStream resource usage and quotas:
-
-```c
-nats.jetstream_account_info(
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Account info: %s", e.data);
-        // Parse JSON response:
-        // {"memory": 1024, "storage": 2048, "streams": 5, "consumers": 10,
-        //  "limits": {"max_memory": 1073741824, "max_storage": 10737418240, ...}}
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
-
-**Use Cases:**
-- Monitor ESP32 device quota usage
-- Prevent resource exhaustion
-- Warn before hitting limits
-- Capacity planning for IoT fleet
-
 ## Key-Value Store
 
-Distributed key-value storage built on JetStream for device configuration and state management.
-
-### Creating a KV Bucket
-
-```c
-kv_config_t kv_config = {
-    .bucket = "device-config",
-    .description = "Device configuration",
-    .max_value_size = 1024,             // 1 KB max value
-    .history = 10,                      // Keep 10 revisions per key
-    .ttl = 0,                           // No expiration
-    .storage = "file",                  // File storage
-    .replicas = 1,
-    .max_bytes = 10485760               // 10 MB bucket limit
-};
-
-nats.kv_create_bucket(
-    &kv_config,
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Bucket created: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
+Key-value storage built on JetStream for device configuration and state. The bucket must already exist.
 
 ### Putting and Getting Values
 
@@ -704,7 +511,7 @@ nats.kv_get(
 
 ### Watching for Changes
 
-Watch a key or key pattern for real-time updates:
+Watch a key or key pattern for updates. A watch sees new writes only, not the current value: to start from the current value, `kv_get` it first, then watch.
 
 ```c
 // Watch specific key
@@ -727,7 +534,7 @@ nats.kv_watch(
 );
 ```
 
-### Deleting and Purging Keys
+### Deleting Keys
 
 ```c
 // Soft delete (preserves history with tombstone)
@@ -736,46 +543,6 @@ nats.kv_delete(
     "old_key",
     [](NATS::msg e) {
         ESP_LOGI(TAG, "Key deleted (soft): %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-
-// Hard delete (purge all revisions)
-nats.kv_purge(
-    "device-config",
-    "old_key",
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Key purged (hard): %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
-
-### Getting Key History
-
-```c
-// Get all revisions of a key
-nats.kv_history(
-    "device-config",
-    "wifi_ssid",
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Revision: %.*s", e.size, e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
-
-### Listing All Keys
-
-```c
-nats.kv_keys(
-    "device-config",
-    [](NATS::msg e) {
-        // Parse JSON response for key list
-        ESP_LOGI(TAG, "Keys: %s", e.data);
     },
     []() { ESP_LOGW(TAG, "Timeout"); },
     5000
@@ -815,280 +582,6 @@ nats.kv_watch("device-config", "*", [](NATS::msg e) {
     // Reload configuration without reboot
     reload_config();
 });
-```
-
-## Object Store
-
-Store large binary objects (firmware, logs, images) with automatic chunking and efficient retrieval.
-
-### Creating an Object Store Bucket
-
-```c
-object_store_config_t obj_config = {
-    .bucket = "firmware",
-    .description = "Firmware images",
-    .ttl = 86400000000000LL,           // 1 day in nanoseconds
-    .storage = "file",
-    .replicas = 1,
-    .max_bytes = 104857600,            // 100 MB
-    .compressed = false                // Not yet implemented
-};
-
-nats.obj_create_bucket(
-    &obj_config,
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Object store created: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
-
-### Storing an Object
-
-Objects are automatically chunked into 128KB pieces for efficient storage:
-
-```c
-// Example: Store firmware image
-uint8_t firmware_data[256000];  // 250 KB firmware
-// ... load firmware data ...
-
-nats.obj_put(
-    "firmware",                        // bucket name
-    "esp32-v1.2.bin",                  // object name
-    firmware_data,                     // data
-    sizeof(firmware_data),             // size
-    "ESP32 firmware v1.2",             // description (optional)
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Firmware stored: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    10000                              // 10 second timeout
-);
-```
-
-### Getting Object Metadata
-
-```c
-nats.obj_get_info(
-    "firmware",
-    "esp32-v1.2.bin",
-    [](NATS::msg e) {
-        // Parse JSON response for metadata
-        ESP_LOGI(TAG, "Object info: %.*s", e.size, e.data);
-        // Response includes: name, size, chunks, nuid, mtime, description
-    },
-    []() { ESP_LOGW(TAG, "Object not found"); },
-    5000
-);
-```
-
-### Downloading an Object
-
-```c
-nats.obj_get(
-    "firmware",
-    "esp32-v1.2.bin",
-    [](NATS::msg e) {
-        // Receive chunks - caller must assemble
-        ESP_LOGI(TAG, "Received chunk: %d bytes", e.size);
-        // Write chunk to flash or buffer
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    30000                              // 30 second timeout for large objects
-);
-```
-
-### Listing Objects in Bucket
-
-```c
-nats.obj_list(
-    "firmware",
-    [](NATS::msg e) {
-        // Parse stream info to extract object list
-        ESP_LOGI(TAG, "Objects: %.*s", e.size, e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
-
-### Deleting an Object
-
-```c
-nats.obj_delete(
-    "firmware",
-    "old-version.bin",
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Object deleted: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
-
-### Watching for New Objects
-
-Get notified when objects are added or modified:
-
-```c
-nats.obj_watch(
-    "firmware",
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "New object: %s", e.subject);
-        // Download and install new firmware
-    }
-);
-```
-
-### Object Store Use Cases for IoT
-
-**Over-the-Air (OTA) Firmware Updates:**
-```c
-// Server uploads new firmware to object store
-// ESP32 watches for new firmware
-nats.obj_watch("firmware", [](NATS::msg e) {
-    ESP_LOGI(TAG, "New firmware available!");
-    // Download and verify firmware
-    // Perform OTA update
-});
-```
-
-**Data Logging:**
-```c
-// Store sensor logs as objects
-uint8_t log_buffer[50000];
-// ... fill log buffer ...
-
-nats.obj_put("logs", "device-123-20250121.log",
-             log_buffer, sizeof(log_buffer),
-             "Daily sensor log", ...);
-```
-
-**Image Storage:**
-```c
-// Store camera snapshots
-uint8_t image_data[65536];  // JPEG image
-nats.obj_put("images", "snapshot-001.jpg",
-             image_data, image_size,
-             "Motion detected", ...);
-```
-
-## Direct Get
-
-Low-latency message retrieval from JetStream streams, bypassing the stream leader for faster access.
-
-### Get Message by Sequence Number
-
-```c
-nats.jetstream_direct_get(
-    "SENSORS",                         // stream name
-    1234,                              // sequence number
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Message: %.*s", e.size, e.data);
-    },
-    []() { ESP_LOGW(TAG, "Message not found"); },
-    5000
-);
-```
-
-### Get Last Message for Subject
-
-```c
-nats.jetstream_direct_get_last(
-    "SENSORS",                         // stream name
-    "sensor.temp.room1",               // subject
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Latest temp: %.*s", e.size, e.data);
-    },
-    []() { ESP_LOGW(TAG, "No messages"); },
-    5000
-);
-```
-
-### Direct Get Use Cases
-
-**Quick Data Lookup:**
-```c
-// Get latest sensor reading without creating a consumer
-nats.jetstream_direct_get_last("SENSORS", "sensor.temp.*", [](NATS::msg e) {
-    // Process latest temperature reading
-});
-```
-
-**Historical Data Access:**
-```c
-// Retrieve specific historical message by sequence
-nats.jetstream_direct_get("EVENTS", historical_seq, [](NATS::msg e) {
-    // Analyze historical event
-});
-```
-
-## Consumer Pause
-
-Temporarily pause message delivery for flow control and resource management.
-
-### Pause Consumer
-
-```c
-// Pause for 30 seconds
-uint64_t pause_duration_ns = 30000000000ULL;  // 30 seconds in nanoseconds
-uint64_t pause_until = (NATSUtil::millis() * 1000000ULL) + pause_duration_ns;
-
-nats.jetstream_consumer_pause(
-    "SENSORS",                         // stream name
-    "my-consumer",                     // consumer name
-    pause_until,                       // pause until timestamp
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Consumer paused: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
-
-### Resume Consumer
-
-```c
-nats.jetstream_consumer_resume(
-    "SENSORS",
-    "my-consumer",
-    [](NATS::msg e) {
-        ESP_LOGI(TAG, "Consumer resumed: %s", e.data);
-    },
-    []() { ESP_LOGW(TAG, "Timeout"); },
-    5000
-);
-```
-
-### Consumer Pause Use Cases
-
-**Resource Management:**
-```c
-// Pause consumer during high-priority task
-nats.jetstream_consumer_pause("SENSORS", "data-processor", pause_time, ...);
-
-// Perform critical operation
-perform_ota_update();
-
-// Resume consumer
-nats.jetstream_consumer_resume("SENSORS", "data-processor", ...);
-```
-
-**Rate Limiting:**
-```c
-// Pause consumer when buffer is full
-if (buffer_full) {
-    uint64_t pause_5_sec = (NATSUtil::millis() * 1000000ULL) + 5000000000ULL;
-    nats.jetstream_consumer_pause("EVENTS", "processor", pause_5_sec, ...);
-}
-```
-
-**Scheduled Maintenance:**
-```c
-// Pause during maintenance window
-uint64_t maintenance_end = get_maintenance_window_end();
-nats.jetstream_consumer_pause("LOGS", "analyzer", maintenance_end, ...);
 ```
 
 ## Reliability Features
@@ -1196,13 +689,14 @@ Smart reconnection with increasing delays to avoid overwhelming the server:
 // Exponential backoff is enabled by default
 nats.exponential_backoff_enabled = true;
 
-// Reconnection delays: 1s, 2s, 4s, 8s, 16s, 30s (max)
+// Each delay is random, between 0 and a cap that doubles per attempt:
+// 1s, 2s, 4s, 8s, 16s, then 30s. The randomness keeps a fleet that lost
+// its server together from reconnecting all at once.
 // Configure in espidf_nats.h:
 // #define NATS_RECONNECT_INTERVAL 1000UL        // Initial delay
 // #define NATS_MAX_RECONNECT_DELAY 30000UL      // Maximum delay
 ```
 
-The library automatically increases the delay between reconnection attempts, helping to reduce server load during outages.
 
 ## Configuration
 
@@ -1217,6 +711,11 @@ Common configuration options can be customized by defining them before including
 ```
 
 ## Version History
+
+### 2.0.0 (in progress)
+- **Removed the admin APIs.** Creating, changing and deleting streams, consumers and KV buckets, the Object Store, Direct Get, consumer pause, ordered consumers, account info and `jetstream_pull` (use `jetstream_fetch`) are gone. Devices publish, fetch and use existing buckets; an admin sets the rest up.
+- `kv_watch` takes no options: the old options parameter was ignored.
+- Reconnect delays have full jitter.
 
 ### 1.4.0
 - **ESP-IDF v6.0 / mbedtls 4.0 compatibility.** Legacy entropy/ctr_drbg setup and `mbedtls_ssl_conf_rng()` are now version-gated via `MBEDTLS_VERSION_NUMBER`. Under mbedtls 4.x the PSA Crypto RNG is used transparently; 3.x builds are unchanged.
