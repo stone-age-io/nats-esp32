@@ -8,3 +8,9 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y
 # The certificate bundle, for the bundle verification scenario.
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+# ESP-IDF 6.0: the examples' Ethernet setup is the ethernet_init registry
+# component, where OpenCores is offered only with the internal and SPI MACs
+# off. Without these, 6.0 drives the real EMAC, which QEMU has not got.
+CONFIG_ETHERNET_INTERNAL_SUPPORT=n
+CONFIG_ETHERNET_SPI_SUPPORT=n
+CONFIG_ETHERNET_OPENETH_SUPPORT=y
