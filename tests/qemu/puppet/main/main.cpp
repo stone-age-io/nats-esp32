@@ -52,6 +52,7 @@
 #include "espidf_nats/service.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "mbedtls/base64.h"
@@ -78,13 +79,28 @@ static char* opt_seed = NULL;
 
 // ---------- output ----------
 
+// One protocol line, written whole. The command task and the client task
+// both print: two separate writes, text then newline, let another task's
+// line in between, and the harness then read "@ok@event reply ..." as one.
+static SemaphoreHandle_t out_lock = NULL;  // made first thing in app_main
 static void out(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    vprintf(fmt, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    printf("\n");
+    if (n < 0) return;
+    char* line = (char*)malloc(n + 2);
+    if (line == NULL) return;
+    va_start(ap, fmt);
+    vsnprintf(line, n + 1, fmt, ap);
+    va_end(ap);
+    line[n] = '\n';
+    line[n + 1] = '\0';
+    xSemaphoreTake(out_lock, portMAX_DELAY);
+    fputs(line, stdout);
     fflush(stdout);
+    xSemaphoreGive(out_lock);
+    free(line);
 }
 
 // base64 of n bytes, or "-" for none. Caller frees.
@@ -447,6 +463,7 @@ static void serial_reader(void*) {
 }
 
 extern "C" void app_main(void) {
+    out_lock = xSemaphoreCreateMutex();
     // Blocking line input on the console UART.
     ESP_ERROR_CHECK(uart_driver_install((uart_port_t)CONFIG_ESP_CONSOLE_UART_NUM, 4096, 0, 0, NULL, 0));
     uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
