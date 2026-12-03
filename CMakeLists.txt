@@ -1,25 +1,13 @@
 cmake_minimum_required(VERSION 3.10)
 
-# Check if esp_websocket_client component is available
-# Note: Managed components use namespace prefix (espressif__esp_websocket_client)
-# while built-in components use plain name (esp_websocket_client)
-idf_build_get_property(build_components BUILD_COMPONENTS)
-if("esp_websocket_client" IN_LIST build_components)
-    set(WEBSOCKET_AVAILABLE TRUE)
-    set(OPTIONAL_REQUIRES esp_websocket_client)
-elseif("espressif__esp_websocket_client" IN_LIST build_components)
-    set(WEBSOCKET_AVAILABLE TRUE)
-    set(OPTIONAL_REQUIRES espressif__esp_websocket_client)
-else()
-    set(WEBSOCKET_AVAILABLE FALSE)
-    set(OPTIONAL_REQUIRES "")
-endif()
+# Header-only. The manifest (idf_component.yml) declares esp_websocket_client
+# and, on ESP-IDF 6.0+, espressif/cjson as public dependencies, so anything
+# that includes these headers gets their include paths too.
+#
+# Do not choose requirements with `IN_LIST BUILD_COMPONENTS`: requirements are
+# resolved before that list is complete, so the check never matches.
 
-# cJSON: ESP-IDF <6.0 ships it as a built-in component named `json`; v6.0+
-# moved it to the component registry as `espressif/cjson`.
-# Choose by version, not by BUILD_COMPONENTS: requirements are resolved
-# before that list is complete, so an IN_LIST check never adds `json`.
-# On v6.0+ the manifest public espressif/cjson dependency adds it.
+# cJSON: built in as `json` up to ESP-IDF 5.x; from 6.0 the manifest adds it.
 if(IDF_VERSION_MAJOR LESS 6)
     set(CJSON_REQUIRES json)
 else()
@@ -28,13 +16,5 @@ endif()
 
 idf_component_register(
     INCLUDE_DIRS include
-    REQUIRES mbedtls lwip ${CJSON_REQUIRES} ${OPTIONAL_REQUIRES}
+    REQUIRES mbedtls lwip ${CJSON_REQUIRES}
 )
-
-# Define CONFIG_ESP_WEBSOCKET_CLIENT_ENABLE if WebSocket component is available
-if(WEBSOCKET_AVAILABLE)
-    target_compile_definitions(${COMPONENT_LIB} INTERFACE CONFIG_ESP_WEBSOCKET_CLIENT_ENABLE=1)
-    message(STATUS "nats-esp32: WebSocket support ENABLED (esp_websocket_client found)")
-else()
-    message(STATUS "nats-esp32: WebSocket support DISABLED (esp_websocket_client not found)")
-endif()

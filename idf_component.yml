@@ -3,7 +3,11 @@ description: NATS client for ESP-IDF (hard fork of debsahu/espidf-nats)
 license: MIT
 dependencies:
   idf: ">=4.4"
-  espressif/esp_websocket_client: ">=1.0.0"
+  # Public: ws_transport.h includes its header, so whoever includes ours needs
+  # its include path.
+  espressif/esp_websocket_client:
+    version: ">=1.0.0"
+    public: true
   # cJSON was a built-in IDF component (name: json) through v5.x; v6.0 moved
   # it to the registry. Public so consumers who include nats_client.h get the
   # cJSON header path transitively.
