@@ -652,8 +652,12 @@ static void run_websocket_tests(bool use_tls) {
     }
 
     ws_nats->on_connect = []() { ESP_LOGI(TAG, "[WS] Connected to NATS via WebSocket"); };
-    ws_nats->on_disconnect = []() { ESP_LOGW(TAG, "[WS] Disconnected from NATS"); };
-    ws_nats->on_error = []() { ESP_LOGE(TAG, "[WS] Error: %s", ws_nats->last_error_string()); };
+    ws_nats->on_disconnect = [](nats_disconnect_reason_t reason, const char* text) {
+        ESP_LOGW(TAG, "[WS] Disconnected (%s) %s", NATS::disconnect_reason_string(reason), text);
+    };
+    ws_nats->on_error = [](nats_error_code_t code, const char* text) {
+        ESP_LOGE(TAG, "[WS] Error: %s: %s", ws_nats->error_string(code), text);
+    };
 
     // Connect via WebSocket
     ESP_LOGI(TAG, "Connecting to WebSocket NATS server %s %s:%d...", mode, WEBSOCKET_SERVER_IP, port);
@@ -732,8 +736,14 @@ static void nats_test_task(void* arg)
     }
 
     nats->on_connect = []() { ESP_LOGI(TAG, "✅ Connected to NATS"); };
-    nats->on_disconnect = []() { ESP_LOGW(TAG, "❌ Disconnected from NATS"); };
-    nats->on_error = []() { ESP_LOGE(TAG, "⚠️  NATS error: %s", nats->last_error_string()); };
+    nats->on_disconnect = [](nats_disconnect_reason_t reason, const char* text) {
+        // auth: the credential expired or was revoked; network: the link
+        // dropped. Only the first needs a new credential before reconnecting.
+        ESP_LOGW(TAG, "❌ Disconnected from NATS (%s) %s", NATS::disconnect_reason_string(reason), text);
+    };
+    nats->on_error = [](nats_error_code_t code, const char* text) {
+        ESP_LOGE(TAG, "⚠️  NATS error: %s: %s", nats->error_string(code), text);
+    };
 
     // Connect
     ESP_LOGI(TAG, "Connecting to NATS server %s:%d...", NATS_SERVER, NATS_PORT);

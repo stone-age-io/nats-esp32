@@ -97,8 +97,20 @@ typedef enum {
     NATS_ERR_WEBSOCKET_INIT_FAILED,    // WebSocket initialization failed
     NATS_ERR_WEBSOCKET_SEND_FAILED,    // WebSocket send failed
     NATS_ERR_WEBSOCKET_HANDSHAKE_FAILED, // WebSocket handshake failed
-    NATS_ERR_PERMISSION_VIOLATION      // Server refused a publish or subscribe; still connected
+    NATS_ERR_PERMISSION_VIOLATION,     // Server refused a publish or subscribe; still connected
+    NATS_ERR_AUTH_FAILED               // Server refused or ended the connection over authentication
 } nats_error_code_t;
+
+/**
+ * Why a connection ended, as on_disconnect reports it
+ */
+typedef enum {
+    NATS_DISCONNECT_NETWORK = 0,       // The link failed or closed: Wi-Fi, server down, TLS error
+    NATS_DISCONNECT_SERVER_ERROR,      // The server sent a fatal -ERR (text given)
+    NATS_DISCONNECT_AUTH,              // The server ended it over authentication: expired, revoked, refused (text given)
+    NATS_DISCONNECT_STALE,             // The server stopped answering PINGs
+    NATS_DISCONNECT_CLOSED             // The application called disconnect(); no reconnect follows
+} nats_disconnect_reason_t;
 
 /**
  * Pending message for offline buffering

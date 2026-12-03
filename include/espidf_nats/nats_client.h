@@ -51,6 +51,11 @@ namespace {
 }
 
 typedef std::function<void()> event_cb;
+// code is the error; text is the server's -ERR text.
+typedef std::function<void(nats_error_code_t code, const char* text)> error_cb;
+// text is the server's -ERR text for NATS_DISCONNECT_AUTH and
+// NATS_DISCONNECT_SERVER_ERROR, and empty otherwise.
+typedef std::function<void(nats_disconnect_reason_t reason, const char* text)> disconnect_cb;
 typedef std::function<void(bool success)> connect_cb;
 
 class NATS {
@@ -111,6 +116,8 @@ class NATS {
         nats_connection_metrics_t metrics;
         nats_error_code_t last_error_code;
         char server_error[256] = {};      // text of the last -ERR
+        nats_disconnect_reason_t disconnect_reason = NATS_DISCONNECT_NETWORK;  // for the next close_connection()
+        bool closed_by_app = false;       // disconnect() was called: process() does not reconnect
         bool awaiting_connect_pong = false;  // CONNECT and PING sent, no PONG yet
         bool draining;
         size_t server_max_payload;        // Max payload size from server INFO (Issue #58, #77)
@@ -128,8 +135,8 @@ class NATS {
         size_t max_pending_messages;
 
         event_cb on_connect;
-        event_cb on_disconnect;
-        event_cb on_error;
+        disconnect_cb on_disconnect;   // the connection ended, and why
+        error_cb on_error;             // the server sent -ERR, fatal or not
 
         // How often the client PINGs the server. A connection that has not
         // answered max_outstanding_pings + 1 PINGs is closed and reconnected,
@@ -722,7 +729,7 @@ class NATS {
                 if (ret < 0 || (size_t)ret != len) {
                     ESP_LOGE(tag, "Transport send_data failed");
                     last_error_code = transport->get_last_error();
-                    disconnect();
+                    close_connection();
                     return false;
                 }
                 return true;
@@ -774,7 +781,7 @@ class NATS {
             if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
 
             if (!success) {
-                disconnect();
+                close_connection();
             }
             return success;
         }
@@ -789,7 +796,7 @@ class NATS {
                 if (ret < 0) {
                     ESP_LOGE(tag, "Transport send_line failed");
                     last_error_code = transport->get_last_error();
-                    disconnect();
+                    close_connection();
                     return;
                 }
                 metrics.bytes_sent += len + strlen(NATS_CR_LF);
@@ -858,7 +865,7 @@ class NATS {
 
             // Check flag AFTER releasing mutex (fixes TOCTOU race condition)
             if (need_disconnect) {
-                disconnect();
+                close_connection();
                 return;
             }
 
@@ -933,7 +940,7 @@ class NATS {
             if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
 
             if (need_disconnect) {
-                disconnect();
+                close_connection();
                 return;
             }
 
@@ -1164,7 +1171,7 @@ class NATS {
                 if (buf == NULL) {
                     ESP_LOGE(tag, "Transport read_bytes failed");
                     last_error_code = transport->get_last_error();
-                    disconnect();
+                    close_connection();
                 }
                 return buf;
             }
@@ -1173,7 +1180,7 @@ class NATS {
             char* buf = (char*)malloc(n + 1);
             if (buf == NULL) {
                 ESP_LOGE(tag, "Failed to allocate read buffer for %zu bytes", n);
-                disconnect();
+                close_connection();
                 return NULL;
             }
 
@@ -1206,7 +1213,7 @@ class NATS {
                     }
                     if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                     free(buf);
-                    disconnect();
+                    close_connection();
                     return NULL;
                 }
                 total_read += ret;
@@ -1255,7 +1262,7 @@ class NATS {
                         ESP_LOGE(tag, "Skip bytes error: %d", ret);
                     }
                     if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
-                    disconnect();
+                    close_connection();
                     return;
                 }
                 remaining -= ret;
@@ -1274,7 +1281,7 @@ class NATS {
                         ESP_LOGE(tag, "Transport read_line failed");
                         last_error_code = transport->get_last_error();
                         free(line);
-                        disconnect();
+                        close_connection();
                         return (char*)calloc(1, sizeof(char));
                     }
                 }
@@ -1285,7 +1292,7 @@ class NATS {
             char* buf = (char*)malloc(cap * sizeof(char));
             if (buf == NULL) {
                 ESP_LOGE(tag, "Failed to allocate readline buffer");
-                disconnect();
+                close_connection();
                 return (char*)calloc(1, sizeof(char)); // Return empty string
             }
             int i = 0;
@@ -1313,7 +1320,7 @@ class NATS {
                     }
                     if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                     free(buf);
-                    disconnect();
+                    close_connection();
                     return (char*)calloc(1, sizeof(char)); // Return empty string
                 }
                 if (c == '\r') continue;
@@ -1324,7 +1331,7 @@ class NATS {
                         ESP_LOGE(tag, "Line too long (exceeds %d bytes)", NATS_MAX_LINE_SIZE);
                         if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                         free(buf);
-                        disconnect();
+                        close_connection();
                         return (char*)calloc(1, sizeof(char));
                     }
                     // Check for overflow before doubling capacity
@@ -1332,7 +1339,7 @@ class NATS {
                         ESP_LOGE(tag, "Readline buffer too large");
                         if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                         free(buf);
-                        disconnect();
+                        close_connection();
                         return (char*)calloc(1, sizeof(char));
                     }
                     cap *= 2;
@@ -1341,7 +1348,7 @@ class NATS {
                         ESP_LOGE(tag, "Failed to realloc readline buffer");
                         if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                         free(buf);
-                        disconnect();
+                        close_connection();
                         return (char*)calloc(1, sizeof(char));
                     }
                     buf = newbuf;
@@ -1407,13 +1414,13 @@ class NATS {
                         if (!tls_config.enabled) {
                             ESP_LOGE(tag, "Server requires TLS but TLS not configured");
                             last_error_code = NATS_ERR_TLS_CONNECTION_FAILED;
-                            disconnect();
+                            close_connection();
                             free(buf);
                             return;
                         }
                         if (!upgrade_to_tls()) {
                             ESP_LOGE(tag, "TLS upgrade failed");
-                            disconnect();
+                            close_connection();
                             free(buf);
                             return;
                         }
@@ -1668,7 +1675,8 @@ class NATS {
 
             if (pings > max_outstanding_pings) {
                 last_error_code = NATS_ERR_MAX_PINGS_EXCEEDED;
-                disconnect();
+                disconnect_reason = NATS_DISCONNECT_STALE;
+                close_connection();
                 return;
             }
 
@@ -2171,11 +2179,19 @@ class NATS {
                        strncasecmp(server_error, "Invalid Publish Subject", 23) == 0) {
                 last_error_code = NATS_ERR_INVALID_SUBJECT;
                 fatal = false;
+            } else if (strcasestr(server_error, "authorization") != NULL ||
+                       strcasestr(server_error, "authentication") != NULL) {
+                // Authorization Violation, User Authentication Expired,
+                // User Authentication Revoked, Account Authentication Expired
+                last_error_code = NATS_ERR_AUTH_FAILED;
+                disconnect_reason = NATS_DISCONNECT_AUTH;
             } else {
                 last_error_code = NATS_ERR_PROTOCOL_ERROR;
+                disconnect_reason = NATS_DISCONNECT_SERVER_ERROR;
             }
-            if (on_error) on_error();
-            if (fatal) disconnect();
+            if (on_error) on_error(last_error_code, server_error);
+            if (fatal) close_connection();
+            else disconnect_reason = NATS_DISCONNECT_NETWORK;
         }
 
         // True when there is something to read: bytes mbedTLS has already
@@ -2595,6 +2611,7 @@ class NATS {
 
     public:
         bool connect(unsigned long timeout_ms = 5000) {
+            closed_by_app = false;
             // Check if already connected
             if (connected) {
                 ESP_LOGW(tag, "Already connected to NATS server");
@@ -2644,7 +2661,7 @@ class NATS {
                         return true;
                     } else {
                         ESP_LOGE(tag, "NATS handshake timeout");
-                        disconnect();
+                        close_connection();
                         // Fall through to try next server
                     }
                 }
@@ -2662,12 +2679,19 @@ class NATS {
         }
 
         void connect_async(connect_cb callback) {
+            closed_by_app = false;
             async_connect_cb = callback;
             connect_state = CONNECTING;
             // Connection will be attempted in process()
         }
 
-        void disconnect() {
+    private:
+        // Ends the connection. The reason is disconnect_reason, set by whoever
+        // knew the cause; anything else is the network. Subscriptions are kept,
+        // and process() reconnects unless the application closed it.
+        void close_connection() {
+            nats_disconnect_reason_t reason = disconnect_reason;
+            disconnect_reason = NATS_DISCONNECT_NETWORK;
             bool was_connected = connected;
             awaiting_connect_pong = false;
 
@@ -2685,7 +2709,7 @@ class NATS {
             if (transport != NULL) {
                 transport->disconnect();
                 // Don't clean up legacy resources when using transport
-                if (was_connected && on_disconnect) on_disconnect();
+                if (was_connected && on_disconnect) on_disconnect(reason, (reason == NATS_DISCONNECT_AUTH || reason == NATS_DISCONNECT_SERVER_ERROR) ? server_error : "");
                 return;
             }
 
@@ -2704,7 +2728,17 @@ class NATS {
             // Subscriptions are preserved so they can be restored on reconnect.
             // Use shutdown() or the destructor to fully clean up subscriptions.
 
-            if (was_connected && on_disconnect) on_disconnect();
+            if (was_connected && on_disconnect) on_disconnect(reason, (reason == NATS_DISCONNECT_AUTH || reason == NATS_DISCONNECT_SERVER_ERROR) ? server_error : "");
+        }
+
+    public:
+        // Closes the connection and keeps it closed: process() does not
+        // reconnect until connect() or connect_async() is called again.
+        // Subscriptions are kept for that reconnect; shutdown() drops them.
+        void disconnect() {
+            closed_by_app = true;
+            disconnect_reason = NATS_DISCONNECT_CLOSED;
+            close_connection();
         }
 
         // Fully close the connection and clean up all subscriptions
@@ -3205,16 +3239,20 @@ class NATS {
                 case NATS_ERR_INVALID_CONFIG: return "Invalid configuration";
                 case NATS_ERR_OUT_OF_MEMORY: return "Out of memory";
                 case NATS_ERR_PERMISSION_VIOLATION: return "Permission violation";
+                case NATS_ERR_AUTH_FAILED: return "Authentication failed";
                 default: return "Unknown error";
             }
         }
 
-        /**
-         * The text of the server's last -ERR, e.g.
-         * Permissions Violation for Subscription to "x". Empty if none.
-         */
-        const char* last_server_error() const {
-            return server_error;
+        static const char* disconnect_reason_string(nats_disconnect_reason_t r) {
+            switch (r) {
+                case NATS_DISCONNECT_NETWORK: return "network";
+                case NATS_DISCONNECT_SERVER_ERROR: return "server_error";
+                case NATS_DISCONNECT_AUTH: return "auth";
+                case NATS_DISCONNECT_STALE: return "stale";
+                case NATS_DISCONNECT_CLOSED: return "closed";
+            }
+            return "unknown";
         }
 
         const char* last_error_string() const {
@@ -3368,8 +3406,9 @@ class NATS {
                 // Handle reconnection for both legacy and transport mode
                 if (connected) {
                     // Transport dropped unexpectedly - force disconnect
-                    disconnect();
+                    close_connection();
                 }
+                if (closed_by_app) return;
                 // Protect reconnect_attempts read with mutex
                 if (state_mutex != NULL) xSemaphoreTakeRecursive(state_mutex, portMAX_DELAY);
                 int attempts = reconnect_attempts;

@@ -44,6 +44,7 @@ address. Nothing in this fork has yet been verified by hand on a board.
 | Certificate bundle accepting a public CA | Unverified | |
 | TLS 1.2; TLS on mbedTLS 4.x (ESP-IDF 6.0) | Unverified | upstream reports ESP32-C6 on ESP-IDF 6.0, TLS 1.2 and 1.3 |
 | No socket left open after a refused or cut connect | Tested | `TestUntrustedServerRefused`, `TestBadPasswordRefused`, `TestTLSHandshakeCut` |
+| Disconnect reason: closed, authentication, network, stale | Tested | `TestDisconnectReasons`, `TestStaleConnection` |
 | A dead link noticed by PING (`set_ping_interval`), then reconnect with subscriptions restored | Tested | `TestStaleConnection` |
 | Reconnect after the server restarts | Unverified | |
 | Reconnect backoff with full jitter | Unit tested | `test_backoff_*` |
@@ -165,16 +166,17 @@ class NATS {
 	);
 
 	bool connect();			// initiate the connection
-	void disconnect();      // close the connection
+	void disconnect();      // close the connection; it stays closed until connect()
+	void set_ping_interval(unsigned long ms); // how soon a dead link is noticed
 
 	bool connected;			// whether or not the client is connected
 
 	int max_outstanding_pings;	// number of outstanding pings to allow before considering the connection closed (default 3)
 	int max_reconnect_attempts; // number of times to attempt reconnects, -1 means no maximum (default -1)
 
-	event_cb on_connect;    // called after NATS finishes connecting to server
-	event_cb on_disconnect; // called when a disconnect happens
-	event_cb on_error;		// called when an error is received
+	event_cb on_connect;         // the server accepted the connection
+	disconnect_cb on_disconnect; // (reason, server text): the connection ended, and why
+	error_cb on_error;           // (code, server text): the server sent -ERR
 
 	void publish(const char* subject, const char* msg = NULL, const char* replyto = NULL);
 	void publish(const char* subject, const bool msg);
@@ -631,6 +633,30 @@ ESP_LOGI(TAG, "Uptime: %lu ms", metrics.uptime);
 
 ### Error Handling
 
+A disconnect says why, so an application can tell a credential the server
+no longer accepts from a dropped link:
+
+```c
+nats.on_disconnect = [](nats_disconnect_reason_t reason, const char* text) {
+    switch (reason) {
+        case NATS_DISCONNECT_AUTH:         // expired, revoked or refused: text has the server's words
+            break;                         // set a new credential before the next attempt
+        case NATS_DISCONNECT_STALE:        // the server stopped answering PINGs
+        case NATS_DISCONNECT_NETWORK:      // the link failed or closed
+        case NATS_DISCONNECT_SERVER_ERROR: // the server sent another fatal -ERR
+            break;                         // the client reconnects by itself
+        case NATS_DISCONNECT_CLOSED:       // disconnect() was called: no reconnect
+            break;
+    }
+};
+
+// Every -ERR, fatal or not. A refused subscribe is NATS_ERR_PERMISSION_VIOLATION
+// and the connection stays up.
+nats.on_error = [](nats_error_code_t code, const char* text) {
+    ESP_LOGE(TAG, "%s: %s", nats.error_string(code), text);
+};
+```
+
 Get detailed error information when operations fail:
 
 ```c
@@ -663,6 +689,8 @@ Available error codes:
 - `NATS_ERR_INVALID_ARG` - Invalid argument
 - `NATS_ERR_OUT_OF_MEMORY` - Memory allocation failed
 - `NATS_ERR_TOO_MANY_SUBS` - Subscription limit exceeded
+- `NATS_ERR_PERMISSION_VIOLATION` - The server refused a publish or subscribe; still connected
+- `NATS_ERR_AUTH_FAILED` - The server refused or ended the connection over authentication
 
 ### Message Buffering
 
@@ -741,6 +769,7 @@ Common configuration options can be customized by defining them before including
 ## Version History
 
 ### 2.0.0 (in progress)
+- **`on_disconnect` and `on_error` carry a reason.** `on_disconnect(reason, text)` and `on_error(code, text)`; `last_server_error()` is gone. `disconnect()` now keeps the client closed: it no longer reconnects by itself.
 - **Callbacks are `std::function`.** A handler can capture state or `this`. A message's pointers are valid only until the callback returns.
 - **Removed the admin APIs.** Creating, changing and deleting streams, consumers and KV buckets, the Object Store, Direct Get, consumer pause, ordered consumers, account info and `jetstream_pull` (use `jetstream_fetch`) are gone. Devices publish, fetch and use existing buckets; an admin sets the rest up.
 - `kv_watch` takes no options: the old options parameter was ignored.

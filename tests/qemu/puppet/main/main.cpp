@@ -8,7 +8,7 @@
 //   connect <host> <port> [user=<b64>] [pass=<b64>] [ca=<b64 pem>]
 //           [cert=<b64 pem>] [key=<b64 pem>] [name=<tls server name>]
 //           [bundle=1] [insecure=1] [ping=<ms>]
-//   disconnect                          (deletes the client: no reconnect)
+//   disconnect                          (stays closed: no reconnect)
 //   sub <subject>                       -> @ok <sid>
 //   pub <subject> <b64 data>
 //   request <subject> <b64 data> <timeout ms>
@@ -18,7 +18,9 @@
 // Replies (lines starting with @, everything else is log output):
 //   @ready                              boot finished, network up
 //   @ok [...]  /  @err <reason>         one per command
-//   @event connected | disconnected | error <code name> <b64 server text or ->
+//   @event connected
+//   @event disconnected <reason> <b64 server text or ->
+//   @event error <code name> <b64 server text or ->
 //   @event noresponders
 //   @event msg <sid> <subject> <reply or -> <b64 data>
 //   @event reply <b64 data> <b64 headers or ->
@@ -100,12 +102,14 @@ static char* unb64(const char* in) {
 // ---------- client callbacks ----------
 
 static void on_connect() { out("@event connected"); }
-static void on_disconnect() { out("@event disconnected"); }
-static void on_error() {
-    if (nats == NULL) return;
-    const char* text = nats->last_server_error();
+static void on_disconnect(nats_disconnect_reason_t reason, const char* text) {
     char* text64 = b64(text, strlen(text));
-    out("@event error %s %s", nats->last_error_string(), text64);
+    out("@event disconnected %s %s", NATS::disconnect_reason_string(reason), text64);
+    free(text64);
+}
+static void on_error(nats_error_code_t code, const char* text) {
+    char* text64 = b64(text, strlen(text));
+    out("@event error %s %s", nats->error_string(code), text64);
     free(text64);
 }
 
@@ -250,8 +254,7 @@ static void handle(char* line) {
 
     if (strcmp(line, "connect") == 0) cmd_connect(args);
     else if (strcmp(line, "disconnect") == 0) {
-        delete nats;  // a disconnected client would reconnect by itself
-        nats = NULL;
+        if (nats) nats->disconnect();
         out("@ok");
     }
     else if (strcmp(line, "flush") == 0) {

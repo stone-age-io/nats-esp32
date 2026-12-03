@@ -56,6 +56,7 @@ func TestMain(m *testing.M) {
 
 type testServer struct {
 	srv  *server.Server
+	opts *server.Options
 	port int
 	tls  *tls.Config // client side, for the Go peer; nil without TLS
 }
@@ -86,7 +87,19 @@ func startServer(t *testing.T, mod func(*server.Options)) *testServer {
 		t.Fatal("nats-server did not start")
 	}
 	t.Cleanup(srv.Shutdown)
-	return &testServer{srv: srv, port: srv.Addr().(*net.TCPAddr).Port}
+	return &testServer{srv: srv, opts: opts, port: srv.Addr().(*net.TCPAddr).Port}
+}
+
+// reload changes the running server's options, as a config reload does.
+func (s *testServer) reload(t *testing.T, mod func(*server.Options)) {
+	t.Helper()
+	o := s.opts.Clone()
+	o.Port = s.port
+	mod(o)
+	if err := s.srv.ReloadOptions(o); err != nil {
+		t.Fatal(err)
+	}
+	s.opts = o
 }
 
 // peer is the Go client on the other end of the device's messages.

@@ -237,7 +237,9 @@ func TestStaleConnection(t *testing.T) {
 	d.must("flush")
 
 	px.stall()
-	d.event("disconnected", 30*time.Second)
+	if e := d.event("disconnected", 30*time.Second); !strings.HasPrefix(e, "disconnected stale ") {
+		t.Fatalf("want a stale disconnect, got: %s", e)
+	}
 	d.event("connected", 30*time.Second)
 	d.must("flush") // the server has the restored SUB
 
@@ -247,4 +249,42 @@ func TestStaleConnection(t *testing.T) {
 		t.Fatalf("got %q after reconnecting", got)
 	}
 	d.noEvent("msg ", 2*time.Second)
+}
+
+// Issue 2.2: a disconnect says why. The application closing it stays closed;
+// a revoked user is told apart from a dropped link.
+func TestDisconnectReasons(t *testing.T) {
+	s := startServer(t, func(o *server.Options) {
+		o.Users = []*server.User{{Username: "device", Password: "pw"}}
+	})
+	d := bootDevice(t)
+	d.checkSockets()
+	user := []string{"user=" + b64("device"), "pass=" + b64("pw")}
+
+	// Closed by the application: no reconnect follows.
+	d.must(connectArgs(s, user...))
+	d.must("disconnect")
+	if e := d.event("disconnected", 10*time.Second); !strings.HasPrefix(e, "disconnected closed ") {
+		t.Fatalf("want closed, got: %s", e)
+	}
+	d.noEvent("connected", 3*time.Second)
+
+	// The user is removed while connected: authentication, with the server's text.
+	d.must(connectArgs(s, user...))
+	s.reload(t, func(o *server.Options) {
+		o.Users = []*server.User{{Username: "someone-else", Password: "pw"}}
+	})
+	e := d.event("disconnected", 10*time.Second)
+	f := strings.Fields(e)
+	if len(f) < 3 || f[1] != "auth" || !strings.Contains(unb64(t, f[2]), "Authorization Violation") {
+		t.Fatalf("want auth with the server's text, got: %s", e)
+	}
+
+	// The server goes away: network.
+	s2 := startServer(t, nil)
+	d.must(connectArgs(s2))
+	s2.srv.Shutdown()
+	if e := d.event("disconnected", 10*time.Second); !strings.HasPrefix(e, "disconnected network ") {
+		t.Fatalf("want network, got: %s", e)
+	}
 }
