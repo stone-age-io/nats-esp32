@@ -14,6 +14,10 @@ struct nats_msg_t {
     const int header_size;
     const char* data;
     const int size;
+    // Status code from the header line ("NATS/1.0 503"), 0 if there is none.
+    // 503 on a request's reply means no responders: nobody is subscribed to
+    // the subject, and the payload is empty. Check it before using the data.
+    const int status;
 };
 
 // Callback types

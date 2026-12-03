@@ -96,7 +96,8 @@ typedef enum {
     NATS_ERR_TOO_MANY_SUBS,            // Subscription limit exceeded
     NATS_ERR_WEBSOCKET_INIT_FAILED,    // WebSocket initialization failed
     NATS_ERR_WEBSOCKET_SEND_FAILED,    // WebSocket send failed
-    NATS_ERR_WEBSOCKET_HANDSHAKE_FAILED // WebSocket handshake failed
+    NATS_ERR_WEBSOCKET_HANDSHAKE_FAILED, // WebSocket handshake failed
+    NATS_ERR_PERMISSION_VIOLATION      // Server refused a publish or subscribe; still connected
 } nats_error_code_t;
 
 /**

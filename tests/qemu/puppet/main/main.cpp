@@ -18,7 +18,8 @@
 // Replies (lines starting with @, everything else is log output):
 //   @ready                              boot finished, network up
 //   @ok [...]  /  @err <reason>         one per command
-//   @event connected | disconnected | error <code name>
+//   @event connected | disconnected | error <code name> <b64 server text or ->
+//   @event noresponders
 //   @event msg <sid> <subject> <reply or -> <b64 data>
 //   @event reply <b64 data> <b64 headers or ->
 //   @event timeout
@@ -100,7 +101,11 @@ static char* unb64(const char* in) {
 static void on_connect() { out("@event connected"); }
 static void on_disconnect() { out("@event disconnected"); }
 static void on_error() {
-    out("@event error %s", nats ? nats->last_error_string() : "?");
+    if (nats == NULL) return;
+    const char* text = nats->last_server_error();
+    char* text64 = b64(text, strlen(text));
+    out("@event error %s %s", nats->last_error_string(), text64);
+    free(text64);
 }
 
 static void on_msg(nats_msg_t m) {
@@ -111,6 +116,10 @@ static void on_msg(nats_msg_t m) {
 }
 
 static void on_reply(nats_msg_t m) {
+    if (m.status == 503) {
+        out("@event noresponders");
+        return;
+    }
     char* data = b64(m.data, m.size);
     char* hdr = b64(m.headers, m.header_size);
     out("@event reply %s %s", data, hdr);

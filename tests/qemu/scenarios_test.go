@@ -107,8 +107,9 @@ func TestDeniedSubscription(t *testing.T) {
 	d.must("sub ok.a")
 	d.must("sub denied.a")
 
-	if e := d.event("error", 5*time.Second); !strings.Contains(e, "ermission") {
-		t.Errorf("error event does not name the permission problem: %s", e)
+	e := strings.Fields(d.event("error", 5*time.Second))
+	if len(e) < 4 || e[1] != "Permission" || !strings.Contains(unb64(t, e[3]), "denied.a") {
+		t.Errorf("error event does not name the denied subject: %v", e)
 	}
 	d.noEvent("disconnected", 5*time.Second)
 

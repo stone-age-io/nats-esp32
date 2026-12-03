@@ -2,6 +2,7 @@
 #define ESPIDF_NATS_CLIENT_H
 
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -108,6 +109,7 @@ class NATS {
 
         nats_connection_metrics_t metrics;
         nats_error_code_t last_error_code;
+        char server_error[256] = {};      // text of the last -ERR
         bool draining;
         size_t server_max_payload;        // Max payload size from server INFO (Issue #58, #77)
         SemaphoreHandle_t mutex;          // Protects data structures (subs, pending_messages)
@@ -1427,6 +1429,13 @@ class NATS {
                 return;
             }
 
+            // -ERR before strtok too: its text has spaces in it.
+            if (strncmp(buf, NATS_CTRL_ERR, strlen(NATS_CTRL_ERR)) == 0) {
+                handle_server_error(buf + strlen(NATS_CTRL_ERR));
+                free(buf);
+                return;
+            }
+
             size_t argc = 0;
             const char* argv[NATS_MAX_ARGV] = {};
             for (int i = 0; i < NATS_MAX_ARGV; i++) {
@@ -1470,7 +1479,8 @@ class NATS {
                     NULL,
                     0,
                     payload_buf,
-                    payload_size
+                    payload_size,
+                    0
                 };
                 metrics.msgs_received++;
                 metrics.bytes_received += payload_size;
@@ -1562,15 +1572,16 @@ class NATS {
                     header_buf,
                     header_size,
                     data_buf,
-                    data_size
+                    data_size,
+                    parse_status(header_buf, header_size)
                 };
                 metrics.msgs_received++;
                 metrics.bytes_received += total_size;
 
-                // Auto-respond to JetStream flow-control heartbeats (Status: 100)
-                // Flow control messages are headers-only with a reply-to that must be echoed back
-                if (data_size == 0 && e.reply != NULL && e.reply[0] != '\0' && header_buf != NULL) {
-                    if (strstr(header_buf, "Status: 100") != NULL) {
+                // Auto-respond to JetStream flow control (status 100 with a reply
+                // subject). Idle heartbeats are status 100 with no reply.
+                if (data_size == 0 && e.reply != NULL && e.reply[0] != '\0') {
+                    if (e.status == 100) {
                         ESP_LOGD(tag, "Auto-responding to flow control heartbeat -> %s", e.reply);
                         publish(e.reply, "");
                         // Don't deliver flow control messages to user callbacks
@@ -1616,17 +1627,6 @@ class NATS {
                 free(full_buf);
             }
             else if (strcmp(argv[0], NATS_CTRL_OK) == 0) {
-            }
-            else if (strcmp(argv[0], NATS_CTRL_ERR) == 0) {
-                // Log the server's error message for debugging
-                if (argc > 1 && argv[1] != NULL) {
-                    ESP_LOGE(tag, "Server error: %s", argv[1]);
-                } else {
-                    ESP_LOGE(tag, "Server error (no details)");
-                }
-                last_error_code = NATS_ERR_PROTOCOL_ERROR;
-                if (on_error != NULL) on_error();
-                disconnect();
             }
             else if (strcmp(argv[0], NATS_CTRL_PING) == 0) {
                 send(NATS_CTRL_PONG);
@@ -2113,6 +2113,50 @@ class NATS {
             }
 #endif
             using_mbedtls_directly = false;
+        }
+
+        // Status code from an HMSG header block ("NATS/1.0 503 ..."), or 0.
+        static int parse_status(const char* hdr, size_t len) {
+            const char* prefix = "NATS/1.0 ";
+            size_t plen = strlen(prefix);
+            if (hdr == NULL || len < plen + 3 || strncmp(hdr, prefix, plen) != 0) return 0;
+            int status = 0;
+            for (size_t i = plen; i < plen + 3; i++) {
+                if (hdr[i] < '0' || hdr[i] > '9') return 0;
+                status = status * 10 + (hdr[i] - '0');
+            }
+            return status;
+        }
+
+        // -ERR from the server. Permission and subject errors are reported and
+        // the connection stays up: the server keeps it open, and disconnecting
+        // would resend the same SUB on reconnect, forever. Anything else ends
+        // the connection, as the server is about to close it.
+        void handle_server_error(const char* text) {
+            while (*text == ' ') text++;
+            size_t n = strlen(text);
+            if (n >= 2 && text[0] == '\'' && text[n - 1] == '\'') {
+                text++;
+                n -= 2;
+            }
+            if (n >= sizeof(server_error)) n = sizeof(server_error) - 1;
+            memcpy(server_error, text, n);
+            server_error[n] = '\0';
+            ESP_LOGE(tag, "Server error: %s", server_error);
+
+            bool fatal = true;
+            if (strncasecmp(server_error, "Permissions Violation", 21) == 0) {
+                last_error_code = NATS_ERR_PERMISSION_VIOLATION;
+                fatal = false;
+            } else if (strncasecmp(server_error, "Invalid Subject", 15) == 0 ||
+                       strncasecmp(server_error, "Invalid Publish Subject", 23) == 0) {
+                last_error_code = NATS_ERR_INVALID_SUBJECT;
+                fatal = false;
+            } else {
+                last_error_code = NATS_ERR_PROTOCOL_ERROR;
+            }
+            if (on_error != NULL) on_error();
+            if (fatal) disconnect();
         }
 
         // True when there is something to read: bytes mbedTLS has already
@@ -3944,8 +3988,17 @@ class NATS {
                 case NATS_ERR_NOT_CONNECTED: return "Not connected";
                 case NATS_ERR_INVALID_CONFIG: return "Invalid configuration";
                 case NATS_ERR_OUT_OF_MEMORY: return "Out of memory";
+                case NATS_ERR_PERMISSION_VIOLATION: return "Permission violation";
                 default: return "Unknown error";
             }
+        }
+
+        /**
+         * The text of the server's last -ERR, e.g.
+         * Permissions Violation for Subscription to "x". Empty if none.
+         */
+        const char* last_server_error() const {
+            return server_error;
         }
 
         const char* last_error_string() const {
