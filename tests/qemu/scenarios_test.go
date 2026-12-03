@@ -180,6 +180,43 @@ func pubSubRequest(t *testing.T, d *device, peer *nats.Conn) {
 	}
 }
 
+// A request's subscription goes once its reply has come: the server's count
+// of subscriptions is back where it was. It used to stay, on the server and
+// in the client, until the client ran out of them.
+func TestRequestsFreeTheirSubscriptions(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	if _, err := peer.Subscribe("svc.echo", func(m *nats.Msg) { _ = m.Respond(m.Data) }); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.Flush()
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+	d.must("flush")
+
+	subs := func() (n uint32) {
+		t.Helper()
+		cz, err := s.srv.Connz(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cz.Conns {
+			n += c.NumSubs
+		}
+		return n
+	}
+	before := subs()
+	for i := 0; i < 5; i++ {
+		d.must("request svc.echo " + b64("ping") + " 5000")
+		d.event("reply ", 10*time.Second)
+	}
+	d.must("flush")
+	if after := subs(); after != before {
+		t.Fatalf("%d subscriptions before five requests, %d after", before, after)
+	}
+}
+
 func msgData(t *testing.T, event string) string {
 	t.Helper()
 	f := strings.Fields(event)
@@ -385,6 +422,41 @@ func TestPublishHeaders(t *testing.T) {
 
 	if r := d.do("hpub with.headers X " + b64("a\r\nInjected: yes") + " " + b64("x")); !strings.HasPrefix(r, "@err") {
 		t.Fatalf("a header value with CRLF was accepted: %s", r)
+	}
+}
+
+// A message with headers and a reply subject is HMSG with six fields. The
+// client split at most five and dropped it: a KV delete on a watch, or a
+// command sent with headers, never arrived. One with no body (a KV delete
+// marker), and a plain message after both, to show the stream stays in step.
+func TestReceiveHeadersWithReply(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+	d.must("sub to.device")
+	d.must("flush")
+
+	send := func(m *nats.Msg) {
+		t.Helper()
+		if err := peer.PublishMsg(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(&nats.Msg{Subject: "to.device", Reply: "r.1", Header: nats.Header{"A": {"b"}}, Data: []byte("hi")})
+	send(&nats.Msg{Subject: "to.device", Reply: "r.2", Header: nats.Header{"KV-Operation": {"DEL"}}})
+	send(&nats.Msg{Subject: "to.device", Data: []byte("after")})
+	_ = peer.Flush()
+
+	if f := strings.Fields(d.event("msg ", 10*time.Second)); len(f) < 5 || f[3] != "r.1" || unb64(t, f[4]) != "hi" {
+		t.Fatalf("with headers and a reply: %v", f)
+	}
+	if f := strings.Fields(d.event("msg ", 10*time.Second)); len(f) < 4 || f[3] != "r.2" {
+		t.Fatalf("headers only, with a reply: %v", f)
+	}
+	if e := d.event("msg ", 10*time.Second); msgData(t, e) != "after" {
+		t.Fatalf("after them: %s", e)
 	}
 }
 

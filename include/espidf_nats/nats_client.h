@@ -1675,14 +1675,6 @@ class NATS {
                 long sid_long = strtol(argv[2], &endptr, 10);
                 if (*endptr != '\0' || sid_long < 0 || sid_long > INT_MAX) { free(buf); return; }
                 int sid = (int)sid_long;
-                // Validate SID bounds (check with mutex)
-                xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                if (sid < 0 || sid >= subs.size() || subs[sid] == NULL) {
-                    xSemaphoreGiveRecursive(mutex);
-                    free(buf);
-                    return;
-                };
-                xSemaphoreGiveRecursive(mutex);
 
                 long payload_size_long = strtol((argc == 5)? argv[4] : argv[3], &endptr, 10);
                 if (*endptr != '\0' || payload_size_long < 0 || payload_size_long > INT_MAX) { free(buf); return; }
@@ -1711,7 +1703,8 @@ class NATS {
 
                 // Get callback and cache maxed check using reference counting (Issues #1, #7)
                 xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                Sub* sub = subs[sid];
+                // A sid we no longer have (a reply after its UNSUB) is read and dropped.
+                Sub* sub = (size_t)sid < subs.size() ? subs[sid] : NULL;
                 bool will_max_out = false;
                 if (sub != NULL && !sub->is_marked_for_deletion()) {
                     // Add reference to prevent deletion during callback
@@ -1737,8 +1730,10 @@ class NATS {
                         free_sids.push(sid);
                         delete sub;
                     } else if (will_max_out) {
-                        // Mark for deletion - will be deleted when ref_count reaches 0
-                        sub->mark_for_deletion();
+                        // Its last message (a request's reply): UNSUB and
+                        // free the slot. Only marking it kept both, on the
+                        // server and here, until NATS_MAX_SUBSCRIPTIONS.
+                        unsubscribe(sid);
                     }
                     xSemaphoreGiveRecursive(mutex);
                 }
@@ -1751,14 +1746,6 @@ class NATS {
                 long sid_long = strtol(argv[2], &endptr, 10);
                 if (*endptr != '\0' || sid_long < 0 || sid_long > INT_MAX) { free(buf); return; }
                 int sid = (int)sid_long;
-                // Validate SID bounds (check with mutex)
-                xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                if (sid < 0 || sid >= subs.size() || subs[sid] == NULL) {
-                    xSemaphoreGiveRecursive(mutex);
-                    free(buf);
-                    return;
-                };
-                xSemaphoreGiveRecursive(mutex);
 
                 long header_size_long = strtol((argc == 6)? argv[4] : argv[3], &endptr, 10);
                 if (*endptr != '\0' || header_size_long < 0 || header_size_long > INT_MAX) { free(buf); return; }
@@ -1817,7 +1804,8 @@ class NATS {
 
                 // Get callback and cache maxed check using reference counting (Issues #1, #7)
                 xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                Sub* sub = subs[sid];
+                // A sid we no longer have (a reply after its UNSUB) is read and dropped.
+                Sub* sub = (size_t)sid < subs.size() ? subs[sid] : NULL;
                 bool will_max_out = false;
                 if (sub != NULL && !sub->is_marked_for_deletion()) {
                     // Add reference to prevent deletion during callback
@@ -1843,8 +1831,10 @@ class NATS {
                         free_sids.push(sid);
                         delete sub;
                     } else if (will_max_out) {
-                        // Mark for deletion - will be deleted when ref_count reaches 0
-                        sub->mark_for_deletion();
+                        // Its last message (a request's reply): UNSUB and
+                        // free the slot. Only marking it kept both, on the
+                        // server and here, until NATS_MAX_SUBSCRIPTIONS.
+                        unsubscribe(sid);
                     }
                     xSemaphoreGiveRecursive(mutex);
                 }

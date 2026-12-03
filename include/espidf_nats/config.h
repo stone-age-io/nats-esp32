@@ -51,7 +51,7 @@
 #define NATS_INBOX_ID_LENGTH 22
 
 // Protocol parsing and limits
-#define NATS_MAX_ARGV 5
+#define NATS_MAX_ARGV 6  // HMSG <subject> <sid> <reply> <header bytes> <total bytes>
 #define NATS_MAX_LINE_SIZE 65536        // Max control line size (64KB)
 #define NATS_MAX_PAYLOAD_SIZE 10485760  // Max message payload (10MB)
 #define NATS_MAX_SUBJECT_LEN 1024       // Max subject length
