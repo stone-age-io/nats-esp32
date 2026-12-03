@@ -3340,7 +3340,7 @@ class NATS {
             publish(reply_subject, "-NAK");
         }
 
-        // Acknowledge with delay (redeliver after delay)
+        // Negative acknowledge, redelivered no sooner than delay_ms from now
         void jetstream_ack_delay(const char* reply_subject, unsigned long delay_ms) {
             if (reply_subject == NULL || reply_subject[0] == 0) return;
             if (!connected) return;
@@ -3348,7 +3348,10 @@ class NATS {
             // Convert milliseconds to nanoseconds
             int64_t delay_ns = delay_ms * 1000000LL;
             char msg[64];
-            snprintf(msg, sizeof(msg), "+NAK {\"delay\":%lld}", delay_ns);
+            // -NAK with a delay, as nats.go NakWithDelay sends it. The server
+            // does not know "+NAK": it ignored it, and the message came back
+            // only after the consumer's AckWait.
+            snprintf(msg, sizeof(msg), "-NAK {\"delay\":%lld}", delay_ns);
             publish(reply_subject, msg);
         }
 

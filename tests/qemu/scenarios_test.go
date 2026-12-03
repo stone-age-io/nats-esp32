@@ -742,7 +742,7 @@ func TestJetStreamPublish(t *testing.T) {
 }
 
 // JetStream fetch from a pull consumer an admin made: ack, nak (redelivered
-// at once) and nak with a delay (redelivered after it).
+// at once) and nak with a delay (held back until it has passed).
 func TestJetStreamFetch(t *testing.T) {
 	s, js := startJetStream(t)
 	if _, err := js.AddStream(&nats.StreamConfig{Name: "WORK", Subjects: []string{"work.>"}, Storage: nats.MemoryStorage}); err != nil {
@@ -789,10 +789,19 @@ func TestJetStreamFetch(t *testing.T) {
 	} else {
 		d.must("ack " + ack)
 	}
+	// During the delay, a short fetch gets nothing: a 408 status message
+	// (no ack subject) or the client's own timeout, whichever comes first.
+	d.must("fetch WORK dev 1 1000")
+	if e := d.event("", 10*time.Second); !strings.HasPrefix(e, "timeout") && !strings.HasSuffix(e, " - -") {
+		t.Fatalf("during the delay: %s", e)
+	}
+	// The server hands a redelivery to a pull made after the delay, not to
+	// one already waiting.
+	time.Sleep(time.Until(start.Add(2500 * time.Millisecond)))
 	d.must("fetch WORK dev 1 5000")
 	data, ack := next()
-	if data != "three" || time.Since(start) < 1500*time.Millisecond {
-		t.Fatalf("after a 2s nak, fetched %q after %s", data, time.Since(start))
+	if data != "three" {
+		t.Fatalf("after the delay, fetched %q", data)
 	}
 	d.must("ack " + ack)
 	d.must("flush")
