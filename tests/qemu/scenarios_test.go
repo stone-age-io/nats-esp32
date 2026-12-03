@@ -4,6 +4,7 @@ package qemu_test
 // its "done when" belongs to.
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -417,4 +418,45 @@ func TestBlockingRequest(t *testing.T) {
 		t.Fatalf("a blocking request from a callback: %s", e)
 	}
 	d.must("flush") // the client task is still alive
+}
+
+// Issue 3.4: with a JetStream domain, a KV get reaches the bucket on the
+// server whose domain it is, and with another domain it reaches nothing.
+func TestJetStreamDomain(t *testing.T) {
+	s := startServer(t, func(o *server.Options) {
+		o.JetStream = true
+		o.JetStreamDomain = "hub"
+		o.StoreDir = t.TempDir()
+	})
+	peer := s.peer(t)
+	js, err := peer.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "cfg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Put("mode", []byte("eco")); err != nil {
+		t.Fatal(err)
+	}
+
+	d := bootDevice(t)
+	d.checkSockets()
+
+	d.must(connectArgs(s, "domain=hub"))
+	d.must("kvget cfg mode 5000")
+	f := strings.Fields(d.event("reply ", 10*time.Second))
+	var got struct {
+		Message struct {
+			Data []byte `json:"data"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(unb64(t, f[1])), &got); err != nil || string(got.Message.Data) != "eco" {
+		t.Fatalf("kv get through domain hub: %q (%v)", unb64(t, f[1]), err)
+	}
+
+	d.must(connectArgs(s, "domain=elsewhere"))
+	d.must("kvget cfg mode 5000")
+	d.event("noresponders", 10*time.Second)
 }

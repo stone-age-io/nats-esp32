@@ -7,8 +7,9 @@
 //
 //   connect <host> <port> [user=<b64>] [pass=<b64>] [ca=<b64 pem>]
 //           [cert=<b64 pem>] [key=<b64 pem>] [name=<tls server name>]
-//           [bundle=1] [insecure=1] [ping=<ms>] [inbox=<prefix>]
+//           [bundle=1] [insecure=1] [ping=<ms>] [inbox=<prefix>] [domain=<js domain>]
 //   disconnect                          (stays closed: no reconnect)
+//   kvget <bucket> <key> <timeout ms>   -> @ok, then a reply, noresponders or timeout event
 //   sub <subject>                       -> @ok <sid>
 //   pub <subject> <b64 data>
 //   hpub <subject> <header name> <b64 header value> <b64 data>
@@ -169,6 +170,7 @@ static void cmd_connect(char* args) {
     bool use_tls = false;
     unsigned long ping_ms = 0;
     const char* inbox = NULL;  // points into args, used before this returns
+    const char* domain = NULL;
     replace(&opt_user, NULL);
     replace(&opt_pass, NULL);
     replace(&opt_ca, NULL);
@@ -195,6 +197,7 @@ static void cmd_connect(char* args) {
         else if (strcmp(k, "insecure") == 0) { tls.skip_cert_verification = true; use_tls = true; }
         else if (strcmp(k, "ping") == 0) ping_ms = strtoul(v, NULL, 10);
         else if (strcmp(k, "inbox") == 0) inbox = v;
+        else if (strcmp(k, "domain") == 0) domain = v;
         else {
             out("@err unknown option %s", k);
             return;
@@ -226,6 +229,10 @@ static void cmd_connect(char* args) {
     nats->on_disconnect = on_disconnect;
     nats->on_error = on_error;
     if (ping_ms > 0) nats->set_ping_interval(ping_ms);
+    if (domain != NULL && !nats->set_jetstream_domain(domain)) {
+        out("@err domain");
+        return;
+    }
     if (inbox != NULL && !nats->set_inbox_prefix(inbox)) {
         out("@err inbox prefix");
         return;
@@ -319,6 +326,15 @@ static void cmd_subreq(char* args) {
     else out("@ok %d", sid);
 }
 
+static void cmd_kvget(char* args) {
+    char* bucket = strtok(args, " ");
+    char* key = strtok(NULL, " ");
+    char* timeout = strtok(NULL, " ");
+    if (nats == NULL || bucket == NULL || key == NULL || timeout == NULL) { out("@err usage"); return; }
+    if (nats->kv_get(bucket, key, on_reply, on_timeout, strtoul(timeout, NULL, 10)) < 0) out("@err kv_get %s", nats->last_error_string());
+    else out("@ok");
+}
+
 static void handle(char* line) {
     char* sp = strchr(line, ' ');
     char* args = sp ? sp + 1 : line + strlen(line);
@@ -339,6 +355,7 @@ static void handle(char* line) {
     else if (strcmp(line, "hpub") == 0) cmd_hpub(args);
     else if (strcmp(line, "request") == 0) cmd_request(args);
     else if (strcmp(line, "brequest") == 0) cmd_brequest(args);
+    else if (strcmp(line, "kvget") == 0) cmd_kvget(args);
     else if (strcmp(line, "subreq") == 0) cmd_subreq(args);
     else if (strcmp(line, "stat") == 0) {
         out("@ok heap_free=%u sockets=%d", (unsigned)esp_get_free_heap_size(), open_sockets());

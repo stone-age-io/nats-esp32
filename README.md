@@ -56,6 +56,7 @@ address. Nothing in this fork has yet been verified by hand on a board.
 | The client runs its own task: reads, PINGs, reconnects and callbacks, while the application publishes from another | Tested | every scenario: the puppet never drives the client |
 | Token, NKey and JWT authentication | Unverified | |
 | WebSocket (`ws://`, `wss://`) | Unverified, builds only | |
+| JetStream domain (`set_jetstream_domain`) for KV and JetStream API requests | Tested | `TestJetStreamDomain` |
 | JetStream publish with ack, deduplication | Unverified; ack parser unit tested | `test_pub_ack_*` |
 | JetStream fetch, ack, nak, delayed ack | Unverified | |
 | Key-Value get, put, delete, watch | Unverified | |
@@ -68,6 +69,10 @@ address. Nothing in this fork has yet been verified by hand on a board.
 JetStream and Key-Value work on streams, consumers and buckets that already
 exist: an admin creates them (for example with the `nats` CLI), not the device.
 The client has no API for creating, changing or deleting them.
+
+A device that can connect to either a leaf node or the hub should set the
+JetStream domain the buckets live in, `set_jetstream_domain("hub")`: without
+one, it reaches whichever JetStream its current server belongs to.
 
 ## Compatibility
 
@@ -797,6 +802,7 @@ Common configuration options can be customized by defining them before including
 ## Version History
 
 ### 2.0.0 (in progress)
+- **`set_jetstream_domain()`** sends KV and JetStream API requests to `$JS.<domain>.API`.
 - **`request()` blocks** and returns the reply, `NATS_ERR_TIMEOUT` or `NATS_ERR_NO_RESPONDERS`. The old asynchronous `request()`, which had no timeout, is gone: use `request_with_timeout()`.
 - **The client runs its own task.** `process()` and `connect_async()` are gone: `connect()` starts the task, and `connect(0)` returns without waiting. Callbacks run on that task.
 - **The client copies every string it keeps** (hostnames, credentials, certificates), so the caller can free its own after the call.

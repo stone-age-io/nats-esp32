@@ -241,6 +241,7 @@ class NATS {
             tls_config.server_name = keep(tls_config.server_name);
         }
 
+        char js_api[64] = "$JS.API";     // see set_jetstream_domain()
         char inbox_prefix[64] = NATS_INBOX_PREFIX;  // ends with a dot; see set_inbox_prefix()
         bool awaiting_connect_pong = false;  // CONNECT and PING sent, no PONG yet
         bool draining;
@@ -276,6 +277,28 @@ class NATS {
         // Set it before connecting. Returns false, and changes nothing, for an
         // empty prefix, an empty token (a leading, trailing or double dot), a space
         // or wildcard, or one over 40 chars.
+        // The JetStream domain the JetStream and KV API requests go to:
+        // $JS.<domain>.API instead of $JS.API. A device on a leaf node
+        // otherwise reaches the leaf's JetStream, and the same device on the
+        // hub reaches the hub's: after a failover its KV reads would silently
+        // go to a different store. NULL or "" goes back to no domain.
+        // Publishes and KV puts go to the stream's subject either way.
+        // Returns false, and changes nothing, unless the domain is letters,
+        // digits, - and _, up to 40 chars.
+        bool set_jetstream_domain(const char* domain) {
+            if (domain == NULL || domain[0] == '\0') {
+                snprintf(js_api, sizeof(js_api), "$JS.API");
+                return true;
+            }
+            size_t n = strlen(domain);
+            if (n > 40 || strspn(domain, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != n) {
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return false;
+            }
+            snprintf(js_api, sizeof(js_api), "$JS.%s.API", domain);
+            return true;
+        }
+
         bool set_inbox_prefix(const char* prefix) {
             if (prefix == NULL) return false;
             size_t n = strlen(prefix);
@@ -3336,7 +3359,7 @@ class NATS {
             snprintf(json + offset, sizeof(json) - offset, "}");
 
             char api_subject[1024];
-            snprintf(api_subject, sizeof(api_subject), "$JS.API.CONSUMER.MSG.NEXT.%s.%s",
+            snprintf(api_subject, sizeof(api_subject), "%s.CONSUMER.MSG.NEXT.%s.%s", js_api,
                     stream_name, consumer_name);
 
             return request_with_timeout(api_subject, json, message_cb, timeout_ms, on_timeout, fetch_config->batch);
@@ -3368,7 +3391,7 @@ class NATS {
             snprintf(stream_name, sizeof(stream_name), "KV_%s", bucket);
 
             char api_subject[1024];
-            int ret = snprintf(api_subject, sizeof(api_subject), "$JS.API.STREAM.MSG.GET.%s", stream_name);
+            int ret = snprintf(api_subject, sizeof(api_subject), "%s.STREAM.MSG.GET.%s", js_api, stream_name);
             if (ret >= (int)sizeof(api_subject)) { free(json); return -1; }
 
             int sid = request_with_timeout(api_subject, json, response_cb, timeout_ms, on_timeout, 1);
