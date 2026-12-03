@@ -10,6 +10,7 @@
 //           [bundle=1] [insecure=1] [ping=<ms>] [inbox=<prefix>] [domain=<js domain>]
 //   disconnect                          (stays closed: no reconnect)
 //   kvget <bucket> <key> <timeout ms>   -> @ok, then a reply, noresponders or timeout event
+//   service <name> <version>            -> @ok <id>: endpoints echo, fail, and grp.ping
 //   sub <subject>                       -> @ok <sid>
 //   pub <subject> <b64 data>
 //   hpub <subject> <header name> <b64 header value> <b64 data>
@@ -45,6 +46,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "espidf_nats.h"
+#include "espidf_nats/service.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -57,6 +59,7 @@ static const size_t LINE_MAX_LEN = 12288;
 
 static QueueHandle_t lines;  // char* lines from the serial reader task
 static NATS* nats = NULL;
+static NATSService* svc = NULL;
 
 // Decoded connect options. They are overwritten and freed as soon as the
 // client is constructed: the client must have copied what it keeps (2.5).
@@ -212,6 +215,10 @@ static void cmd_connect(char* args) {
         tls.server_name = opt_name;
     }
 
+    if (svc != NULL) {  // it holds the old client
+        delete svc;
+        svc = NULL;
+    }
     if (nats != NULL) {
         delete nats;
         nats = NULL;
@@ -335,6 +342,29 @@ static void cmd_kvget(char* args) {
     else out("@ok");
 }
 
+static void cmd_service(char* args) {
+    char* name = strtok(args, " ");
+    char* version = strtok(NULL, " ");
+    if (nats == NULL || name == NULL || version == NULL) { out("@err usage"); return; }
+    delete svc;
+    svc = new NATSService(nats, name, version, "puppet test service");
+    svc->add_metadata("board", "qemu");
+    svc->add_endpoint("echo", [](NATSServiceRequest& r) {
+        std::string data(r.data(), r.size());
+        r.respond(data.c_str());
+    });
+    svc->add_endpoint("fail", [](NATSServiceRequest& r) {
+        r.respond_error("500", "boom", "details");
+    });
+    NATSServiceGroup grp = svc->group("grp");
+    grp.add_endpoint("ping", [](NATSServiceRequest& r) { r.respond("pong"); }, NULL, {{"unit", "none"}});
+    if (!svc->start()) {
+        out("@err service");
+        return;
+    }
+    out("@ok %s", svc->id());
+}
+
 static void handle(char* line) {
     char* sp = strchr(line, ' ');
     char* args = sp ? sp + 1 : line + strlen(line);
@@ -356,6 +386,7 @@ static void handle(char* line) {
     else if (strcmp(line, "request") == 0) cmd_request(args);
     else if (strcmp(line, "brequest") == 0) cmd_brequest(args);
     else if (strcmp(line, "kvget") == 0) cmd_kvget(args);
+    else if (strcmp(line, "service") == 0) cmd_service(args);
     else if (strcmp(line, "subreq") == 0) cmd_subreq(args);
     else if (strcmp(line, "stat") == 0) {
         out("@ok heap_free=%u sockets=%d", (unsigned)esp_get_free_heap_size(), open_sockets());

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/micro"
 )
 
 // Issue 0.3: TCP, publish, subscribe, request/reply.
@@ -459,4 +460,79 @@ func TestJetStreamDomain(t *testing.T) {
 	d.must(connectArgs(s, "domain=elsewhere"))
 	d.must("kvget cfg mode 5000")
 	d.event("noresponders", 10*time.Second)
+}
+
+// Issue 3.3: the device's service answers $SRV PING, INFO and STATS as
+// nats.go's micro types read them, and its endpoints reply, errors included.
+func TestService(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+	id := d.must("service thermo 1.2.3")
+	d.must("flush")
+
+	ask := func(subject string, v any) {
+		t.Helper()
+		m, err := peer.Request(subject, nil, 5*time.Second)
+		if err != nil {
+			t.Fatalf("%s: %v", subject, err)
+		}
+		if err := json.Unmarshal(m.Data, v); err != nil {
+			t.Fatalf("%s: %v in %s", subject, err, m.Data)
+		}
+	}
+
+	var ping micro.Ping
+	ask("$SRV.PING.thermo", &ping)
+	if ping.Type != micro.PingResponseType || ping.Name != "thermo" || ping.ID != id || ping.Version != "1.2.3" ||
+		ping.Metadata["board"] != "qemu" {
+		t.Fatalf("ping: %+v", ping)
+	}
+
+	var info micro.Info
+	ask("$SRV.INFO.thermo."+id, &info)
+	if info.Type != micro.InfoResponseType || info.Description != "puppet test service" || len(info.Endpoints) != 3 {
+		t.Fatalf("info: %+v", info)
+	}
+	want := map[string]string{"echo": "echo", "fail": "fail", "ping": "grp.ping"}
+	for _, e := range info.Endpoints {
+		if want[e.Name] != e.Subject || e.QueueGroup != micro.DefaultQueueGroup {
+			t.Fatalf("endpoint %+v", e)
+		}
+		if e.Name == "ping" && e.Metadata["unit"] != "none" {
+			t.Fatalf("endpoint metadata %+v", e.Metadata)
+		}
+	}
+
+	if m, err := peer.Request("echo", []byte("hi"), 5*time.Second); err != nil || string(m.Data) != "hi" {
+		t.Fatalf("echo: %v %v", m, err)
+	}
+	if m, err := peer.Request("grp.ping", nil, 5*time.Second); err != nil || string(m.Data) != "pong" {
+		t.Fatalf("grp.ping: %v %v", m, err)
+	}
+	m, err := peer.Request("fail", nil, 5*time.Second)
+	if err != nil || m.Header.Get(micro.ErrorHeader) != "boom" || m.Header.Get(micro.ErrorCodeHeader) != "500" ||
+		string(m.Data) != "details" {
+		t.Fatalf("fail: %v %v", m, err)
+	}
+
+	var stats micro.Stats
+	ask("$SRV.STATS", &stats)
+	if stats.Type != micro.StatsResponseType || stats.ID != id {
+		t.Fatalf("stats: %+v", stats)
+	}
+	for _, e := range stats.Endpoints {
+		switch e.Name {
+		case "echo", "ping":
+			if e.NumRequests != 1 || e.NumErrors != 0 {
+				t.Fatalf("stats %s: %+v", e.Name, e)
+			}
+		case "fail":
+			if e.NumRequests != 1 || e.NumErrors != 1 || e.LastError != "500:boom" {
+				t.Fatalf("stats fail: %+v", e)
+			}
+		}
+	}
 }

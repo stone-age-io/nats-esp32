@@ -29,6 +29,7 @@
  * - util.h: Utility classes (Array, Queue, MillisTimer, RingBuffer)
  * - types.h: Type definitions (structs, enums, transport types)
  * - headers.h: NATSHeaders, to build and read message headers
+ * - service.h: NATSService, the micro protocol (not included here: include it to use it)
  * - subscription.h: Subscription management
  * - transport.h: Abstract transport interface
  * - ws_transport.h: WebSocket transport implementation (optional)

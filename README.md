@@ -35,6 +35,7 @@ address. Nothing in this fork has yet been verified by hand on a board.
 | Flush (PING/PONG round trip) | Tested | every test that subscribes |
 | Request/reply | Tested | `TestPubSubRequest` |
 | No responders (status 503) | Tested | `TestNoResponders` |
+| Services (`NATSService`): `$SRV` PING, INFO, STATS; endpoints, groups, metadata, error replies | Tested, read with nats.go `micro` | `TestService` |
 | Blocking request: reply, timeout, no responders; refused from a callback | Tested | `TestBlockingRequest` |
 | Request timeout (async, `request_with_timeout`) | Unverified | |
 | Own inbox prefix (`set_inbox_prefix`), so a device can be allowed only its own replies | Tested | `TestInboxPrefix` |
@@ -442,6 +443,39 @@ nats.request_with_timeout(
 );
 ```
 
+### Services
+
+`NATSService` (in `espidf_nats/service.h`, which `espidf_nats.h` does not
+include) speaks the NATS services protocol that `nats micro` and the Go, Rust
+and JS clients use: the device shows up in `nats micro ls`, answers
+`$SRV.PING`, `$SRV.INFO` and `$SRV.STATS`, and counts requests, errors and
+processing time per endpoint.
+
+```c
+#include "espidf_nats/service.h"
+
+NATSService svc(&nats, "thermostat", "1.0.0", "Room thermostat");
+svc.add_metadata("room", "kitchen");
+
+svc.add_endpoint("setpoint", [](NATSServiceRequest& r) {
+    std::string value(r.data(), r.size());
+    if (!apply_setpoint(value)) {
+        r.respond_error("400", "setpoint out of range");  // Nats-Service-Error headers
+        return;
+    }
+    r.respond("ok");
+});
+
+NATSServiceGroup cfg = svc.group("config");        // subjects config.*
+cfg.add_endpoint("get", handle_config_get);
+
+svc.start();                                      // after connect(); survives reconnects
+```
+
+Endpoints use queue group `q` unless given another, so several devices can
+serve one subject. Handlers run on the client task and must respond before
+they return.
+
 ### The client task
 
 The client runs on its own FreeRTOS task, started by the first `connect()`.
@@ -802,6 +836,7 @@ Common configuration options can be customized by defining them before including
 ## Version History
 
 ### 2.0.0 (in progress)
+- **Services:** `NATSService` implements the micro protocol (ADR-32).
 - **`set_jetstream_domain()`** sends KV and JetStream API requests to `$JS.<domain>.API`.
 - **`request()` blocks** and returns the reply, `NATS_ERR_TIMEOUT` or `NATS_ERR_NO_RESPONDERS`. The old asynchronous `request()`, which had no timeout, is gone: use `request_with_timeout()`.
 - **The client runs its own task.** `process()` and `connect_async()` are gone: `connect()` starts the task, and `connect(0)` returns without waiting. Callbacks run on that task.
