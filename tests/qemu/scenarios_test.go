@@ -197,3 +197,54 @@ func TestBadPasswordRefused(t *testing.T) {
 	}
 	d.must(connectArgs(s, "user="+b64("device"), "pass="+b64("right")))
 }
+
+// Issue 1.2: a TLS handshake cut partway, 20 times at different points, leaves
+// no socket open, and the device can still connect afterwards.
+func TestTLSHandshakeCut(t *testing.T) {
+	p := newPKI(t)
+	s := startTLSServer(t, p, false)
+	d := bootDevice(t)
+	d.checkSockets()
+	px := startProxy(t, s)
+	before := d.sockets()
+
+	for i := 1; i <= 20; i++ {
+		px.cut(i * 40) // the server's handshake is a little under 1 KB
+		if r := d.do(px.connectArgs(tlsOpts(p)...)); !strings.HasPrefix(r, "@err") {
+			t.Fatalf("cut %d bytes into the handshake, connect said: %s", i*40, r)
+		}
+		d.must("disconnect")
+	}
+	if n := d.sockets(); n != before {
+		t.Fatalf("sockets open: %d before, %d after 20 cut handshakes", before, n)
+	}
+	px.cut(-1)
+	d.must(px.connectArgs(tlsOpts(p)...))
+}
+
+// Issue 1.8: a link that stops carrying traffic, without closing, is noticed
+// by unanswered PINGs. The client reconnects, its subscription comes back, and
+// a message is delivered once.
+func TestStaleConnection(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	px := startProxy(t, s)
+
+	d.must(px.connectArgs("ping=1000"))
+	d.must("sub stale.>")
+	d.must("flush")
+
+	px.stall()
+	d.event("disconnected", 30*time.Second)
+	d.event("connected", 30*time.Second)
+	d.must("flush") // the server has the restored SUB
+
+	_ = peer.Publish("stale.a", []byte("after"))
+	_ = peer.Flush()
+	if got := msgData(t, d.event("msg ", 10*time.Second)); got != "after" {
+		t.Fatalf("got %q after reconnecting", got)
+	}
+	d.noEvent("msg ", 2*time.Second)
+}

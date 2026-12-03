@@ -7,8 +7,8 @@
 //
 //   connect <host> <port> [user=<b64>] [pass=<b64>] [ca=<b64 pem>]
 //           [cert=<b64 pem>] [key=<b64 pem>] [name=<tls server name>]
-//           [bundle=1] [insecure=1]
-//   disconnect
+//           [bundle=1] [insecure=1] [ping=<ms>]
+//   disconnect                          (deletes the client: no reconnect)
 //   sub <subject>                       -> @ok <sid>
 //   pub <subject> <b64 data>
 //   request <subject> <b64 data> <timeout ms>
@@ -153,6 +153,7 @@ static void cmd_connect(char* args) {
     }
     nats_tls_config_t tls = {};
     bool use_tls = false;
+    unsigned long ping_ms = 0;
     replace(&opt_user, NULL);
     replace(&opt_pass, NULL);
     replace(&opt_ca, NULL);
@@ -177,6 +178,7 @@ static void cmd_connect(char* args) {
         else if (strcmp(k, "name") == 0) replace(&opt_name, strdup(v));
         else if (strcmp(k, "bundle") == 0) { tls.crt_bundle_attach = (void*)esp_crt_bundle_attach; use_tls = true; }
         else if (strcmp(k, "insecure") == 0) { tls.skip_cert_verification = true; use_tls = true; }
+        else if (strcmp(k, "ping") == 0) ping_ms = strtoul(v, NULL, 10);
         else {
             out("@err unknown option %s", k);
             return;
@@ -199,6 +201,7 @@ static void cmd_connect(char* args) {
     nats->on_connect = on_connect;
     nats->on_disconnect = on_disconnect;
     nats->on_error = on_error;
+    if (ping_ms > 0) nats->set_ping_interval(ping_ms);
     if (nats->connect()) {
         out("@ok");
     } else {
@@ -245,7 +248,8 @@ static void handle(char* line) {
 
     if (strcmp(line, "connect") == 0) cmd_connect(args);
     else if (strcmp(line, "disconnect") == 0) {
-        if (nats) nats->disconnect();
+        delete nats;  // a disconnected client would reconnect by itself
+        nats = NULL;
         out("@ok");
     }
     else if (strcmp(line, "flush") == 0) {

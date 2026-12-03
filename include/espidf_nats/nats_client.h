@@ -131,6 +131,12 @@ class NATS {
         event_cb on_disconnect;
         event_cb on_error;
 
+        // How often the client PINGs the server. A connection that has not
+        // answered max_outstanding_pings + 1 PINGs is closed and reconnected,
+        // so this sets how soon a dead link is noticed. Default
+        // NATS_PING_INTERVAL (2 minutes).
+        void set_ping_interval(unsigned long ms) { ping_timer.set_interval(ms); }
+
     public:
         /**
          * Single server constructor
@@ -363,8 +369,8 @@ class NATS {
 
         // Destructor to cleanup resources
         ~NATS() {
-            // Disconnect if still connected
-            if (connected) {
+            // Close the socket if one is open, connected or not
+            if (connected || sockfd >= 0) {
                 disconnect();
             }
 

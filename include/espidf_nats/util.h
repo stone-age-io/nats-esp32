@@ -84,11 +84,13 @@ namespace NATSUtil {
      * Interval timer for periodic tasks
      */
     class MillisTimer {
-        const unsigned long interval;
+        unsigned long interval;
         unsigned long t;
         public:
         MillisTimer(const unsigned long interval) :
             interval(interval), t(millis()) {}
+
+        void set_interval(unsigned long ms) { interval = ms; }
 
         bool process() {
             unsigned long ms = millis();
