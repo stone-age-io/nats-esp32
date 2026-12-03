@@ -1,0 +1,401 @@
+package qemu_test
+
+import (
+	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+)
+
+// From inside QEMU's user-mode network, the host is 10.0.2.2.
+const hostFromDevice = "10.0.2.2"
+
+// The name in the server certificate. The device checks it, so it connects
+// with name=nats.test rather than relying on matching an IP address.
+const serverName = "nats.test"
+
+// QEMU is slow at public-key crypto, so give TLS and auth room.
+const handshakeTimeout = 15 * time.Second
+
+func TestMain(m *testing.M) {
+	if os.Getenv("IDF_PATH") == "" {
+		fmt.Println("skipping: run inside the ESP-IDF environment (see tests/qemu/README.md)")
+		os.Exit(0)
+	}
+	cmd := exec.Command("idf.py", "build")
+	cmd.Dir = "puppet"
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Println("building the puppet failed:", err)
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
+// ---------- server ----------
+
+type testServer struct {
+	srv  *server.Server
+	port int
+	tls  *tls.Config // client side, for the Go peer; nil without TLS
+}
+
+// startServer runs a nats-server for one test. mod adjusts its options.
+func startServer(t *testing.T, mod func(*server.Options)) *testServer {
+	t.Helper()
+	opts := &server.Options{
+		Host:        "0.0.0.0",
+		Port:        server.RANDOM_PORT,
+		NoLog:       true,
+		NoSigs:      true,
+		AuthTimeout: handshakeTimeout.Seconds(),
+		TLSTimeout:  handshakeTimeout.Seconds(),
+	}
+	if mod != nil {
+		mod(opts)
+	}
+	srv, err := server.NewServer(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("NATS_LOG") != "" {
+		srv.ConfigureLogger()
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("nats-server did not start")
+	}
+	t.Cleanup(srv.Shutdown)
+	return &testServer{srv: srv, port: srv.Addr().(*net.TCPAddr).Port}
+}
+
+// peer is the Go client on the other end of the device's messages.
+func (s *testServer) peer(t *testing.T, opts ...nats.Option) *nats.Conn {
+	t.Helper()
+	if s.tls != nil {
+		opts = append(opts, nats.Secure(s.tls))
+	}
+	nc, err := nats.Connect(fmt.Sprintf("nats://127.0.0.1:%d", s.port), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	return nc
+}
+
+// ---------- certificates ----------
+
+type keyPair struct {
+	cert    *x509.Certificate
+	key     *ecdsa.PrivateKey
+	certPEM []byte
+	keyPEM  []byte
+}
+
+// ECDSA P-256: QEMU does RSA very slowly.
+func newCert(t *testing.T, tmpl *x509.Certificate, parent *keyPair) *keyPair {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, _ := rand.Int(rand.Reader, big.NewInt(1<<62))
+	tmpl.SerialNumber = serial
+	tmpl.NotBefore = time.Now().Add(-time.Hour)
+	tmpl.NotAfter = time.Now().Add(24 * time.Hour)
+	signer, signerKey := tmpl, key
+	if parent != nil {
+		signer, signerKey = parent.cert, parent.key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, signer, &key.PublicKey, signerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := x509.ParseCertificate(der)
+	keyDER, _ := x509.MarshalECPrivateKey(key)
+	return &keyPair{
+		cert:    cert,
+		key:     key,
+		certPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		keyPEM:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+	}
+}
+
+type pki struct {
+	ca, server, client *keyPair
+}
+
+func newPKI(t *testing.T) *pki {
+	ca := newCert(t, &x509.Certificate{
+		Subject:               pkix.Name{CommonName: "nats-esp32 test CA"},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}, nil)
+	return &pki{
+		ca: ca,
+		server: newCert(t, &x509.Certificate{
+			Subject:     pkix.Name{CommonName: serverName},
+			DNSNames:    []string{serverName},
+			IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+			KeyUsage:    x509.KeyUsageDigitalSignature,
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}, ca),
+		client: newCert(t, &x509.Certificate{
+			Subject:     pkix.Name{CommonName: "device"},
+			KeyUsage:    x509.KeyUsageDigitalSignature,
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}, ca),
+	}
+}
+
+func (p *pki) pool() *x509.CertPool {
+	pool := x509.NewCertPool()
+	pool.AddCert(p.ca.cert)
+	return pool
+}
+
+// withTLS turns on TLS for a server, and client certificates if verify.
+func (p *pki) withTLS(verify bool) func(*server.Options) {
+	return func(o *server.Options) {
+		pair, err := tls.X509KeyPair(p.server.certPEM, p.server.keyPEM)
+		if err != nil {
+			panic(err)
+		}
+		o.TLS = true
+		o.TLSVerify = verify
+		o.TLSConfig = &tls.Config{
+			Certificates: []tls.Certificate{pair},
+			ClientCAs:    p.pool(),
+			MinVersion:   tls.VersionTLS12,
+		}
+		if verify {
+			o.TLSConfig.ClientAuth = tls.RequireAndVerifyClientCert
+		}
+	}
+}
+
+// startTLSServer is startServer with TLS, and a Go peer that trusts it.
+func startTLSServer(t *testing.T, p *pki, verify bool) *testServer {
+	s := startServer(t, p.withTLS(verify))
+	s.tls = &tls.Config{RootCAs: p.pool(), ServerName: serverName}
+	if verify {
+		pair, _ := tls.X509KeyPair(p.client.certPEM, p.client.keyPEM)
+		s.tls.Certificates = []tls.Certificate{pair}
+	}
+	return s
+}
+
+// ---------- device ----------
+
+type device struct {
+	t       *testing.T
+	stdin   io.Writer
+	replies chan string // @ready, @ok, @err
+	events  chan string // @event ...
+
+	mu         sync.Mutex
+	transcript []string
+}
+
+// bootDevice starts the puppet in QEMU and waits until its network is up.
+// It is stopped when the test ends; if the test failed, its serial output is
+// printed.
+func bootDevice(t *testing.T) *device {
+	t.Helper()
+	cmd := exec.Command("idf.py", "qemu", "--qemu-extra-args=-no-reboot")
+	cmd.Dir = "puppet"
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	d := &device{
+		t:       t,
+		stdin:   stdin,
+		replies: make(chan string, 16),
+		events:  make(chan string, 256),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := strings.TrimRight(sc.Text(), "\r")
+			d.mu.Lock()
+			d.transcript = append(d.transcript, line)
+			d.mu.Unlock()
+			switch {
+			case strings.HasPrefix(line, "@event "):
+				d.events <- strings.TrimPrefix(line, "@event ")
+			case strings.HasPrefix(line, "@"):
+				d.replies <- line
+			}
+		}
+	}()
+
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		<-done
+		if t.Failed() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			lines := d.transcript
+			if len(lines) > 300 {
+				lines = lines[len(lines)-300:]
+			}
+			t.Logf("device serial output (last %d lines):\n%s", len(lines), strings.Join(lines, "\n"))
+		}
+	})
+
+	if got := d.reply(90 * time.Second); got != "@ready" {
+		t.Fatalf("device did not boot: %q", got)
+	}
+	return d
+}
+
+func (d *device) reply(within time.Duration) string {
+	select {
+	case r := <-d.replies:
+		return r
+	case <-time.After(within):
+		return "(no reply within " + within.String() + ")"
+	}
+}
+
+// do sends one command line and returns its reply (@ok ... or @err ...).
+func (d *device) do(line string) string {
+	d.t.Helper()
+	if _, err := io.WriteString(d.stdin, line+"\n"); err != nil {
+		d.t.Fatal(err)
+	}
+	return d.reply(2 * handshakeTimeout)
+}
+
+// must is do, failing the test unless the reply is @ok.
+func (d *device) must(line string) string {
+	d.t.Helper()
+	r := d.do(line)
+	if !strings.HasPrefix(r, "@ok") {
+		d.t.Fatalf("%s: %s", strings.SplitN(line, " ", 2)[0], r)
+	}
+	return strings.TrimSpace(strings.TrimPrefix(r, "@ok"))
+}
+
+// event waits for the next event starting with prefix, skipping others.
+func (d *device) event(prefix string, within time.Duration) string {
+	d.t.Helper()
+	deadline := time.After(within)
+	for {
+		select {
+		case e := <-d.events:
+			if strings.HasPrefix(e, prefix) {
+				return e
+			}
+		case <-deadline:
+			d.t.Fatalf("no %q event within %s", prefix, within)
+		}
+	}
+}
+
+// noEvent fails if an event starting with prefix arrives within the window.
+func (d *device) noEvent(prefix string, within time.Duration) {
+	d.t.Helper()
+	deadline := time.After(within)
+	for {
+		select {
+		case e := <-d.events:
+			if strings.HasPrefix(e, prefix) {
+				d.t.Fatalf("unexpected event: %s", e)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+// sockets returns the device's count of open lwIP sockets.
+func (d *device) sockets() int {
+	d.t.Helper()
+	for _, f := range strings.Fields(d.must("stat")) {
+		if v, ok := strings.CutPrefix(f, "sockets="); ok {
+			n, _ := strconv.Atoi(v)
+			return n
+		}
+	}
+	d.t.Fatal("stat: no sockets field")
+	return 0
+}
+
+// checkSockets makes the test fail if the device ends it with more sockets
+// open than it started with (see issue 1.2). Call it right after boot.
+func (d *device) checkSockets() {
+	before := d.sockets()
+	d.t.Cleanup(func() {
+		if d.t.Failed() {
+			return
+		}
+		d.do("disconnect")
+		if after := d.sockets(); after != before {
+			d.t.Errorf("sockets open: %d at start, %d at end", before, after)
+		}
+	})
+}
+
+func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+func unb64(t *testing.T, s string) string {
+	t.Helper()
+	if s == "-" {
+		return ""
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		t.Fatalf("bad base64 %q: %v", s, err)
+	}
+	return string(b)
+}
+
+// connectArgs is the device's connect command for a server.
+func connectArgs(s *testServer, opts ...string) string {
+	return strings.Join(append([]string{"connect", hostFromDevice, strconv.Itoa(s.port)}, opts...), " ")
+}
+
+func tlsOpts(p *pki) []string {
+	return []string{"ca=" + b64(string(p.ca.certPEM)), "name=" + serverName}
+}
+
+func mtlsOpts(p *pki) []string {
+	return append(tlsOpts(p), "cert="+b64(string(p.client.certPEM)), "key="+b64(string(p.client.keyPEM)))
+}

@@ -1,6 +1,5 @@
-spike/build/
-spike/sdkconfig
-spike/sdkconfig.old
-spike/dependencies.lock
-spike/managed_components/
-*.log
+puppet/build/
+puppet/sdkconfig
+puppet/sdkconfig.old
+puppet/dependencies.lock
+puppet/managed_components/

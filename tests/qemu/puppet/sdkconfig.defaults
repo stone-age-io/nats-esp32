@@ -4,3 +4,7 @@ CONFIG_EXAMPLE_CONNECT_ETHERNET=y
 CONFIG_EXAMPLE_USE_OPENETH=y
 CONFIG_EXAMPLE_CONNECT_IPV6=n
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# TLS 1.3, as the example uses; Go's server negotiates it.
+CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y
+# The certificate bundle, for the bundle verification scenario.
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y

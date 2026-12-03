@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 jobs:
@@ -38,13 +37,10 @@ jobs:
     container: espressif/idf:v5.5.6
     steps:
       - uses: actions/checkout@v4
-      - name: QEMU spike
-        shell: bash
-        run: |
-          . "$IDF_PATH/export.sh" >/dev/null
-          tests/qemu/run-spike.sh
-      - if: failure()
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-go@v5
         with:
-          name: qemu-logs
-          path: tests/qemu/*.log
+          go-version-file: tests/qemu/go.mod
+          cache-dependency-path: tests/qemu/go.sum
+      - name: QEMU tests
+        shell: bash
+        run: tests/qemu/run.sh

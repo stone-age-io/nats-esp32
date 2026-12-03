@@ -1,0 +1,297 @@
+// The puppet: does what the Go tests in tests/qemu tell it to over the serial
+// console, and prints what happened. It never retries or fixes anything up:
+// if the client misbehaves, the puppet reports exactly that and Go decides.
+//
+// Commands, one per line, fields separated by spaces. Anything that can hold
+// spaces or binary is base64.
+//
+//   connect <host> <port> [user=<b64>] [pass=<b64>] [ca=<b64 pem>]
+//           [cert=<b64 pem>] [key=<b64 pem>] [name=<tls server name>]
+//           [bundle=1] [insecure=1]
+//   disconnect
+//   sub <subject>                       -> @ok <sid>
+//   pub <subject> <b64 data>
+//   request <subject> <b64 data> <timeout ms>
+//   flush                               (PING/PONG with the server)
+//   stat                                -> @ok heap_free=<n> sockets=<n>
+//
+// Replies (lines starting with @, everything else is log output):
+//   @ready                              boot finished, network up
+//   @ok [...]  /  @err <reason>         one per command
+//   @event connected | disconnected | error <code name>
+//   @event msg <sid> <subject> <reply or -> <b64 data>
+//   @event reply <b64 data> <b64 headers or ->
+//   @event timeout
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "driver/uart.h"
+#include "driver/uart_vfs.h"
+#include "esp_crt_bundle.h"
+#include "esp_event.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "espidf_nats.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "lwip/sockets.h"
+#include "mbedtls/base64.h"
+#include "nvs_flash.h"
+#include "protocol_examples_common.h"
+
+static const size_t LINE_MAX_LEN = 12288;
+
+static QueueHandle_t lines;  // char* lines from the serial reader task
+static NATS* nats = NULL;
+
+// Decoded connect options. The client keeps pointers into these, so they live
+// until the next connect.
+static char* opt_user = NULL;
+static char* opt_pass = NULL;
+static char* opt_ca = NULL;
+static char* opt_cert = NULL;
+static char* opt_key = NULL;
+static char* opt_name = NULL;
+
+// ---------- output ----------
+
+static void out(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    fflush(stdout);
+}
+
+// base64 of n bytes, or "-" for none. Caller frees.
+static char* b64(const char* data, size_t n) {
+    if (data == NULL || n == 0) return strdup("-");
+    size_t olen = 0;
+    mbedtls_base64_encode(NULL, 0, &olen, (const unsigned char*)data, n);
+    char* buf = (char*)malloc(olen + 1);
+    mbedtls_base64_encode((unsigned char*)buf, olen + 1, &olen, (const unsigned char*)data, n);
+    buf[olen] = '\0';
+    return buf;
+}
+
+// Decoded base64 as a NUL-terminated string (PEM parsers need the NUL), or
+// NULL if it does not decode. Caller frees.
+static char* unb64(const char* in) {
+    size_t olen = 0;
+    size_t inlen = strlen(in);
+    mbedtls_base64_decode(NULL, 0, &olen, (const unsigned char*)in, inlen);
+    char* buf = (char*)malloc(olen + 1);
+    if (mbedtls_base64_decode((unsigned char*)buf, olen + 1, &olen, (const unsigned char*)in, inlen) != 0) {
+        free(buf);
+        return NULL;
+    }
+    buf[olen] = '\0';
+    return buf;
+}
+
+// ---------- client callbacks ----------
+
+static void on_connect() { out("@event connected"); }
+static void on_disconnect() { out("@event disconnected"); }
+static void on_error() {
+    out("@event error %s", nats ? nats->last_error_string() : "?");
+}
+
+static void on_msg(nats_msg_t m) {
+    char* data = b64(m.data, m.size);
+    out("@event msg %d %s %s %s", m.sid, m.subject,
+        (m.reply && m.reply[0]) ? m.reply : "-", data);
+    free(data);
+}
+
+static void on_reply(nats_msg_t m) {
+    char* data = b64(m.data, m.size);
+    char* hdr = b64(m.headers, m.header_size);
+    out("@event reply %s %s", data, hdr);
+    free(data);
+    free(hdr);
+}
+
+static void on_timeout() { out("@event timeout"); }
+
+// ---------- commands ----------
+
+static int open_sockets() {
+    int n = 0;
+    for (int fd = LWIP_SOCKET_OFFSET; fd < LWIP_SOCKET_OFFSET + CONFIG_LWIP_MAX_SOCKETS; fd++) {
+        if (fcntl(fd, F_GETFL, 0) >= 0) n++;
+    }
+    return n;
+}
+
+static void replace(char** slot, char* value) {
+    free(*slot);
+    *slot = value;
+}
+
+static void cmd_connect(char* args) {
+    char* host = strtok(args, " ");
+    char* port = strtok(NULL, " ");
+    if (host == NULL || port == NULL) {
+        out("@err usage");
+        return;
+    }
+    nats_tls_config_t tls = {};
+    bool use_tls = false;
+    replace(&opt_user, NULL);
+    replace(&opt_pass, NULL);
+    replace(&opt_ca, NULL);
+    replace(&opt_cert, NULL);
+    replace(&opt_key, NULL);
+    replace(&opt_name, NULL);
+
+    for (char* tok; (tok = strtok(NULL, " ")) != NULL;) {
+        char* eq = strchr(tok, '=');
+        if (eq == NULL) {
+            out("@err bad option %s", tok);
+            return;
+        }
+        *eq = '\0';
+        const char* k = tok;
+        const char* v = eq + 1;
+        if (strcmp(k, "user") == 0) replace(&opt_user, unb64(v));
+        else if (strcmp(k, "pass") == 0) replace(&opt_pass, unb64(v));
+        else if (strcmp(k, "ca") == 0) { replace(&opt_ca, unb64(v)); use_tls = true; }
+        else if (strcmp(k, "cert") == 0) replace(&opt_cert, unb64(v));
+        else if (strcmp(k, "key") == 0) replace(&opt_key, unb64(v));
+        else if (strcmp(k, "name") == 0) replace(&opt_name, strdup(v));
+        else if (strcmp(k, "bundle") == 0) { tls.crt_bundle_attach = (void*)esp_crt_bundle_attach; use_tls = true; }
+        else if (strcmp(k, "insecure") == 0) { tls.skip_cert_verification = true; use_tls = true; }
+        else {
+            out("@err unknown option %s", k);
+            return;
+        }
+    }
+
+    if (use_tls) {
+        tls.enabled = true;
+        if (opt_ca) { tls.ca_cert = opt_ca; tls.ca_cert_len = strlen(opt_ca) + 1; }
+        if (opt_cert) { tls.client_cert = opt_cert; tls.client_cert_len = strlen(opt_cert) + 1; }
+        if (opt_key) { tls.client_key = opt_key; tls.client_key_len = strlen(opt_key) + 1; }
+        tls.server_name = opt_name;
+    }
+
+    if (nats != NULL) {
+        delete nats;
+        nats = NULL;
+    }
+    nats = new NATS(host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL);
+    nats->on_connect = on_connect;
+    nats->on_disconnect = on_disconnect;
+    nats->on_error = on_error;
+    if (nats->connect()) {
+        out("@ok");
+    } else {
+        out("@err connect %s", nats->last_error_string());
+    }
+}
+
+static void cmd_sub(char* args) {
+    char* subject = strtok(args, " ");
+    if (nats == NULL || subject == NULL) { out("@err usage"); return; }
+    int sid = nats->subscribe(subject, on_msg);
+    if (sid < 0) out("@err subscribe %s", nats->last_error_string());
+    else out("@ok %d", sid);
+}
+
+static void cmd_pub(char* args) {
+    char* subject = strtok(args, " ");
+    char* data64 = strtok(NULL, " ");
+    if (nats == NULL || subject == NULL || data64 == NULL) { out("@err usage"); return; }
+    char* data = unb64(data64);
+    if (data == NULL) { out("@err base64"); return; }
+    nats->publish(subject, data);
+    free(data);
+    out("@ok");
+}
+
+static void cmd_request(char* args) {
+    char* subject = strtok(args, " ");
+    char* data64 = strtok(NULL, " ");
+    char* timeout = strtok(NULL, " ");
+    if (nats == NULL || subject == NULL || data64 == NULL || timeout == NULL) { out("@err usage"); return; }
+    char* data = unb64(data64);
+    if (data == NULL) { out("@err base64"); return; }
+    int sid = nats->request_with_timeout(subject, data, on_reply, strtoul(timeout, NULL, 10), on_timeout);
+    free(data);
+    if (sid < 0) out("@err request %s", nats->last_error_string());
+    else out("@ok");
+}
+
+static void handle(char* line) {
+    char* sp = strchr(line, ' ');
+    char* args = sp ? sp + 1 : line + strlen(line);
+    if (sp) *sp = '\0';
+
+    if (strcmp(line, "connect") == 0) cmd_connect(args);
+    else if (strcmp(line, "disconnect") == 0) {
+        if (nats) nats->disconnect();
+        out("@ok");
+    }
+    else if (strcmp(line, "flush") == 0) {
+        // PING/PONG round trip: the server has processed everything before it.
+        if (nats && nats->flush(5000)) out("@ok");
+        else out("@err flush");
+    }
+    else if (strcmp(line, "sub") == 0) cmd_sub(args);
+    else if (strcmp(line, "pub") == 0) cmd_pub(args);
+    else if (strcmp(line, "request") == 0) cmd_request(args);
+    else if (strcmp(line, "stat") == 0) {
+        out("@ok heap_free=%u sockets=%d", (unsigned)esp_get_free_heap_size(), open_sockets());
+    }
+    else out("@err unknown command %s", line);
+}
+
+// ---------- tasks ----------
+
+static void serial_reader(void*) {
+    static char buf[LINE_MAX_LEN];
+    for (;;) {
+        if (fgets(buf, sizeof(buf), stdin) == NULL) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        buf[strcspn(buf, "\r\n")] = '\0';
+        if (buf[0] == '\0') continue;
+        char* line = strdup(buf);
+        xQueueSend(lines, &line, portMAX_DELAY);
+    }
+}
+
+extern "C" void app_main(void) {
+    // Blocking line input on the console UART.
+    ESP_ERROR_CHECK(uart_driver_install((uart_port_t)CONFIG_ESP_CONSOLE_UART_NUM, 4096, 0, 0, NULL, 0));
+    uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
+    uart_vfs_dev_port_set_rx_line_endings(CONFIG_ESP_CONSOLE_UART_NUM, ESP_LINE_ENDINGS_LF);
+    setvbuf(stdin, NULL, _IONBF, 0);
+
+    ESP_ERROR_CHECK(nvs_flash_init());
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    ESP_ERROR_CHECK(example_connect());
+
+    lines = xQueueCreate(8, sizeof(char*));
+    xTaskCreate(serial_reader, "serial", 4096, NULL, 5, NULL);
+    out("@ready");
+
+    // Commands and the client run on this one task, as the client expects.
+    for (;;) {
+        char* line;
+        if (xQueueReceive(lines, &line, pdMS_TO_TICKS(10)) == pdTRUE) {
+            handle(line);
+            free(line);
+        }
+        if (nats != NULL) nats->process();
+    }
+}
