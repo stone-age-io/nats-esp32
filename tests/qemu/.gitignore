@@ -1,0 +1,6 @@
+spike/build/
+spike/sdkconfig
+spike/sdkconfig.old
+spike/dependencies.lock
+spike/managed_components/
+*.log
