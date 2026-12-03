@@ -60,7 +60,7 @@ release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 | NKey seed alone; an unknown seed refused | Tested | `TestNKeySeed` |
 | Revoked user: auth disconnect, credential replaced with `set_creds`, reconnect | Tested | `TestCredentialReplaced` |
 | Token authentication | Unverified | |
-| WebSocket (`ws://`, `wss://`) | Unverified, builds only | |
+| WebSocket (`ws://`, `wss://`), reconnect after a server restart | Tested | `TestWebSocket`, `TestWebSocketTLS` |
 | JetStream domain (`set_jetstream_domain`) for KV and JetStream API requests | Tested | `TestJetStreamDomain` |
 | JetStream publish with ack, deduplication | Unverified; ack parser unit tested | `test_pub_ack_*` |
 | JetStream fetch, ack, nak, delayed ack | Unverified | |

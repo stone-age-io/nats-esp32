@@ -169,6 +169,9 @@ public:
             ws_cfg.client_key = tls_config.client_key;
             ws_cfg.client_key_len = tls_config.client_key_len;
             ws_cfg.skip_cert_common_name_check = tls_config.skip_cert_verification;
+            // The name the certificate must carry, when it is not the host
+            // dialled (an IP address, say), as server_name does over TCP.
+            ws_cfg.cert_common_name = tls_config.server_name;
         }
 
         // Create WebSocket client

@@ -9,6 +9,7 @@
 //           [cert=<b64 pem>] [key=<b64 pem>] [name=<tls server name>]
 //           [bundle=1] [insecure=1] [ping=<ms>] [inbox=<prefix>] [domain=<js domain>]
 //           [creds=<b64 .creds file>] [seed=<b64 nkey seed>]
+//           [ws=1]   (WebSocket, path /nats; with ca= or insecure=1, wss)
 //   disconnect                          (stays closed: no reconnect)
 //   setcreds <b64 .creds file>          replace the credential while running
 //   kvget <bucket> <key> <timeout ms>   -> @ok, then a reply, noresponders or timeout event
@@ -175,6 +176,7 @@ static void cmd_connect(char* args) {
     replace(&opt_host, strdup(host));
     nats_tls_config_t tls = {};
     bool use_tls = false;
+    bool use_ws = false;
     unsigned long ping_ms = 0;
     const char* inbox = NULL;  // points into args, used before this returns
     const char* domain = NULL;
@@ -207,6 +209,7 @@ static void cmd_connect(char* args) {
         else if (strcmp(k, "domain") == 0) domain = v;
         else if (strcmp(k, "creds") == 0) replace(&opt_creds, unb64(v));
         else if (strcmp(k, "seed") == 0) replace(&opt_seed, unb64(v));
+        else if (strcmp(k, "ws") == 0) use_ws = true;
         else {
             out("@err unknown option %s", k);
             return;
@@ -229,7 +232,11 @@ static void cmd_connect(char* args) {
         delete nats;
         nats = NULL;
     }
-    nats = new NATS(opt_host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL);
+    if (use_ws) {
+        nats = NATS::create_websocket(opt_host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL, "/nats");
+    } else {
+        nats = new NATS(opt_host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL);
+    }
     replace(&opt_host, NULL);
     replace(&opt_user, NULL);
     replace(&opt_pass, NULL);

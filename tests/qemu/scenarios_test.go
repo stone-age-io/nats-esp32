@@ -615,6 +615,11 @@ func TestServerRestart(t *testing.T) {
 	d := bootDevice(t)
 	d.checkSockets()
 	d.must(connectArgs(s))
+	serverRestart(t, s, d)
+}
+
+func serverRestart(t *testing.T, s *testServer, d *device) {
+	t.Helper()
 	d.must("sub restart.test")
 	d.must("flush")
 
@@ -641,4 +646,34 @@ func TestServerRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("after restart")
+}
+
+// Issue 1.8: the same over WebSocket (ws://): pub/sub, request, and a server
+// restart, which the WebSocket transport reconnects through on its own.
+func TestWebSocket(t *testing.T) {
+	s := startWSServer(t, nil)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(wsConnectArgs(s))
+
+	pubSubRequest(t, d, peer)
+	serverRestart(t, s, d)
+}
+
+// Issue 1.8: wss://, checking the server certificate against the run's CA and
+// a name that is not the address dialled; a server signed by another CA is
+// refused.
+func TestWebSocketTLS(t *testing.T) {
+	p, other := newPKI(t), newPKI(t)
+	s := startWSServer(t, p)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+
+	if r := d.do(wsConnectArgs(s, tlsOpts(other)...)); !strings.HasPrefix(r, "@err") {
+		t.Fatalf("connected to a server signed by another CA: %s", r)
+	}
+	d.must(wsConnectArgs(s, tlsOpts(p)...))
+	pubSubRequest(t, d, peer)
 }

@@ -57,10 +57,11 @@ func TestMain(m *testing.M) {
 // ---------- server ----------
 
 type testServer struct {
-	srv  *server.Server
-	opts *server.Options
-	port int
-	tls  *tls.Config // client side, for the Go peer; nil without TLS
+	srv    *server.Server
+	opts   *server.Options
+	port   int
+	wsPort int         // the WebSocket listener, when there is one
+	tls    *tls.Config // client side, for the Go peer; nil without TLS
 }
 
 // startServer runs a nats-server for one test. mod adjusts its options.
@@ -323,6 +324,33 @@ func startTLSServer(t *testing.T, p *pki, verify bool) *testServer {
 	return s
 }
 
+// startWSServer is startServer with a WebSocket listener too: plain, or
+// with p, TLS (wss). The Go peer uses the plain TCP port.
+func startWSServer(t *testing.T, p *pki) *testServer {
+	t.Helper()
+	l, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsPort := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	s := startServer(t, func(o *server.Options) {
+		o.Websocket.Host = "0.0.0.0"
+		o.Websocket.Port = wsPort
+		if p == nil {
+			o.Websocket.NoTLS = true
+			return
+		}
+		pair, err := tls.X509KeyPair(p.server.certPEM, p.server.keyPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.Websocket.TLSConfig = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
+	})
+	s.wsPort = wsPort
+	return s
+}
+
 // ---------- device ----------
 
 type device struct {
@@ -537,6 +565,11 @@ func unb64(t *testing.T, s string) string {
 // connectArgs is the device's connect command for a server.
 func connectArgs(s *testServer, opts ...string) string {
 	return strings.Join(append([]string{"connect", hostFromDevice, strconv.Itoa(s.port)}, opts...), " ")
+}
+
+// wsConnectArgs is connectArgs over WebSocket.
+func wsConnectArgs(s *testServer, opts ...string) string {
+	return strings.Join(append([]string{"connect", hostFromDevice, strconv.Itoa(s.wsPort), "ws=1"}, opts...), " ")
 }
 
 func tlsOpts(p *pki) []string {
