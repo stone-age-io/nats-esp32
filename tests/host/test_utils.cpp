@@ -297,6 +297,42 @@ void test_random_distribution() {
     PASS();
 }
 
+// ===== Reconnect backoff (issue 1.5) =====
+
+void test_backoff_bounds() {
+    TEST("backoff_with_jitter stays within [0, backoff]");
+    const unsigned long expect[] = {1000, 2000, 4000, 8000, 16000, 30000, 30000};
+    for (int a = 0; a < 7; a++) {
+        ASSERT(NATSUtil::backoff_with_jitter(a, 1000, 30000, 0) == 0, "r=0 gives 0");
+        ASSERT(NATSUtil::backoff_with_jitter(a, 1000, 30000, expect[a]) == expect[a],
+               "r=backoff gives the full backoff");
+        ASSERT(NATSUtil::backoff_with_jitter(a, 1000, 30000, UINT32_MAX) <= expect[a],
+               "never above the backoff");
+    }
+    PASS();
+}
+
+void test_backoff_cap_no_overflow() {
+    TEST("backoff_with_jitter caps at max for any attempt count");
+    for (int a = 0; a < 1000; a++) {
+        ASSERT(NATSUtil::backoff_with_jitter(a, 1000, 30000, UINT32_MAX) <= 30000, "capped");
+    }
+    ASSERT(NATSUtil::backoff_with_jitter(-1, 1000, 30000, 999) == 999, "negative attempts: base");
+    PASS();
+}
+
+void test_backoff_spreads() {
+    TEST("backoff_with_jitter spreads devices out");
+    int buckets[10] = {};
+    for (int i = 0; i < 10000; i++) {
+        buckets[NATSUtil::backoff_with_jitter(5, 1000, 30000, (uint32_t)rand()) / 3001]++;
+    }
+    for (int i = 0; i < 10; i++) {
+        ASSERT(buckets[i] > 500, "every tenth of the window is used");
+    }
+    PASS();
+}
+
 // ===== Secure Memory Tests =====
 
 void test_secure_zero() {
@@ -508,6 +544,11 @@ int main() {
     test_random_range();
     test_random_edge_cases();
     test_random_distribution();
+
+    printf("\n--- Reconnect backoff ---\n");
+    test_backoff_bounds();
+    test_backoff_cap_no_overflow();
+    test_backoff_spreads();
 
     printf("\n--- Secure Memory ---\n");
     test_secure_zero();

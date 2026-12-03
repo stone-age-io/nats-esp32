@@ -45,6 +45,22 @@ namespace NATSUtil {
     }
 
     /**
+     * Reconnect delay with full jitter: a random time between 0 and the
+     * exponential backoff (base doubled per failed attempt, capped at max).
+     * Without jitter, every device in a fleet retries in lockstep when a
+     * server restarts. r is a random value (esp_random()).
+     */
+    inline unsigned long backoff_with_jitter(int attempts, unsigned long base,
+                                             unsigned long max, uint32_t r) {
+        unsigned long backoff = base;
+        for (int i = 0; i < attempts && backoff < max; i++) {
+            backoff *= 2;  // backoff < max here, so this cannot overflow
+        }
+        if (backoff > max) backoff = max;
+        return r % (backoff + 1);
+    }
+
+    /**
      * Generate random number from 0 to max-1
      * Uses rejection sampling to avoid modulo bias (Issue #17)
      */

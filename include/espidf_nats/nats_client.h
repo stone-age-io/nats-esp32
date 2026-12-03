@@ -102,6 +102,7 @@ class NATS {
         int outstanding_pings;
         int reconnect_attempts;
         unsigned long last_reconnect_attempt;
+        unsigned long reconnect_delay_ms = 0;  // drawn once per attempt, see schedule_reconnect()
 
         ConnectState connect_state;
         connect_cb async_connect_cb;
@@ -1877,21 +1878,19 @@ class NATS {
             buf[size - 1] = '\0';
         }
 
-        unsigned long get_reconnect_delay() {
-            if (!exponential_backoff_enabled) {
-                return NATS_RECONNECT_INTERVAL;
+        // Start the wait before the next reconnect attempt. The delay is drawn
+        // here, once: process() checks it on every tick, and a fresh random
+        // value each time would make the real wait the shortest of many draws.
+        void schedule_reconnect() {
+            last_reconnect_attempt = NATSUtil::millis();
+            if (exponential_backoff_enabled) {
+                // Up to 1s, 2s, 4s, 8s, 16s, then 30s, each with full jitter
+                reconnect_delay_ms = NATSUtil::backoff_with_jitter(
+                    reconnect_attempts, NATS_RECONNECT_INTERVAL, NATS_MAX_RECONNECT_DELAY, esp_random());
+            } else {
+                reconnect_delay_ms = NATSUtil::backoff_with_jitter(
+                    0, NATS_RECONNECT_INTERVAL, NATS_RECONNECT_INTERVAL, esp_random());
             }
-
-            // Exponential backoff: 1s, 2s, 4s, 8s, 16s, 30s (max)
-            // Prevent overflow by capping reconnect_attempts
-            if (reconnect_attempts >= 30) {
-                return NATS_MAX_RECONNECT_DELAY;
-            }
-            unsigned long delay = NATS_RECONNECT_INTERVAL * (1UL << reconnect_attempts);
-            if (delay > NATS_MAX_RECONNECT_DELAY) {
-                delay = NATS_MAX_RECONNECT_DELAY;
-            }
-            return delay;
         }
 
         void buffer_message(const char* subject, const char* msg, const char* replyto, const char* headers) {
@@ -2666,7 +2665,7 @@ class NATS {
             bool was_connected = connected;
             awaiting_connect_pong = false;
 
-            last_reconnect_attempt = NATSUtil::millis();
+            schedule_reconnect();
             connected = false;
             connect_state = DISCONNECTED;
             async_connect_cb = NULL;
@@ -4213,12 +4212,9 @@ class NATS {
 
                 if (max_reconnect_attempts == -1 || attempts < max_reconnect_attempts) {
                     unsigned long current_time = NATSUtil::millis();
-                    unsigned long reconnect_delay = get_reconnect_delay();
-
-                    // Check if enough time has passed for the next reconnect attempt
-                    if (current_time - last_reconnect_attempt >= reconnect_delay) {
-                        last_reconnect_attempt = current_time;
+                    if (current_time - last_reconnect_attempt >= reconnect_delay_ms) {
                         connect();
+                        schedule_reconnect();  // counts from the end of this attempt
                     }
                 }
             }
