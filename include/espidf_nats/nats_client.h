@@ -2114,6 +2114,22 @@ class NATS {
 #endif
             using_mbedtls_directly = false;
         }
+
+        // True when there is something to read: bytes mbedTLS has already
+        // decrypted (a TLS record can hold several messages, and select() cannot
+        // see what mbedTLS buffers), or data waiting on the socket.
+        bool socket_readable(long timeout_us) {
+            if (using_mbedtls_directly && mbedtls_ssl != NULL &&
+                mbedtls_ssl_get_bytes_avail(mbedtls_ssl) > 0) {
+                return true;
+            }
+            fd_set rfds;
+            struct timeval tv = {0, timeout_us};
+            FD_ZERO(&rfds);
+            FD_SET(sockfd, &rfds);
+            return select(sockfd + 1, &rfds, NULL, NULL, &tv) > 0 && FD_ISSET(sockfd, &rfds);
+        }
+
         bool upgrade_to_tls() {
             if (!tls_config.enabled || sockfd < 0) {
                 return false;
@@ -2550,13 +2566,7 @@ class NATS {
                     while (!connected && (NATSUtil::millis() - start_time) < timeout_ms) {
                         // Check for incoming data (INFO message from server)
                         if (sockfd >= 0) {
-                            int fd_to_check = sockfd;
-                            fd_set rfds;
-                            struct timeval tv = {0, 100000};  // 100ms timeout
-                            FD_ZERO(&rfds);
-                            FD_SET(fd_to_check, &rfds);
-                            int ret = select(fd_to_check + 1, &rfds, NULL, NULL, &tv);
-                            if (ret > 0 && FD_ISSET(fd_to_check, &rfds)) {
+                            if (socket_readable(100000)) {  // 100ms timeout
                                 if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
                                 recv();  // Process INFO message, send CONNECT
                                 if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
@@ -3967,13 +3977,7 @@ class NATS {
                 }
                 // Handle legacy sockfd-based connections (TCP/TLS)
                 else if (sockfd >= 0) {
-                    int fd_to_check = sockfd;
-                    fd_set rfds;
-                    struct timeval tv = {0, 10000}; // 10ms timeout
-                    FD_ZERO(&rfds);
-                    FD_SET(fd_to_check, &rfds);
-                    int ret = select(fd_to_check + 1, &rfds, NULL, NULL, &tv);
-                    if (ret > 0 && FD_ISSET(fd_to_check, &rfds)) {
+                    if (socket_readable(10000)) {  // 10ms timeout
                         if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
                         recv();
                         if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
@@ -4089,14 +4093,7 @@ class NATS {
 
             // Legacy socket-based processing
             if (sockfd >= 0) {
-                int fd_to_check = sockfd;
-
-                fd_set rfds;
-                struct timeval tv = {0, 0};
-                FD_ZERO(&rfds);
-                FD_SET(fd_to_check, &rfds);
-                int ret = select(fd_to_check + 1, &rfds, NULL, NULL, &tv);
-                if (ret > 0 && FD_ISSET(fd_to_check, &rfds)) {
+                if (socket_readable(0)) {
                     if (recv_mutex != NULL) xSemaphoreTakeRecursive(recv_mutex, portMAX_DELAY);
                     recv();
                     if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
