@@ -33,6 +33,7 @@
 #include "util.h"
 #include "types.h"
 #include "subscription.h"
+#include "nkeys.h"
 #include "transport.h"
 
 // Auto-detect esp_websocket_client availability using __has_include (C++17)
@@ -809,30 +810,53 @@ class NATS {
 #endif // CONFIG_ESP_WEBSOCKET_CLIENT_ENABLE
 
         /**
-         * Set authentication configuration
+         * Set authentication configuration. Strings are copied.
          *
-         * @param config Authentication configuration
+         * For NKey auth give the seed: the client derives the public key and
+         * signs the server's nonce itself (Ed25519, libsodium). For a .creds
+         * file, set_creds() is simpler.
          *
-         * @note For NKey auth, you must provide a sign_fn callback that performs
-         *       ed25519 signing. ESP-IDF's mbedtls may support this via
-         *       mbedtls_pk_sign() with MBEDTLS_PK_EDDSA type (ESP-IDF v5.1+).
-         *
-         * @note For .creds file auth, parse the file first with
-         *       NATSUtil::parse_creds_file() and pass the resulting config here.
+         * Safe to call at any time, from any task, including while the client
+         * reconnects: the next CONNECT uses it. That is how a device replaces
+         * a credential the server expired or revoked (on_disconnect says
+         * NATS_DISCONNECT_AUTH) without restarting.
          */
         void set_auth(const nats_auth_config_t* config) {
             if (config != NULL) {
+                AuthLock lock(state_mutex);
                 free_kept(kept_auth);
                 auth_config = *config;
                 auth_config.token = auth_config.token ? keep_in(kept_auth, auth_config.token, strlen(auth_config.token)) : NULL;
                 auth_config.jwt = auth_config.jwt ? keep_in(kept_auth, auth_config.jwt, strlen(auth_config.jwt)) : NULL;
                 auth_config.nkey_seed = auth_config.nkey_seed ? keep_in(kept_auth, auth_config.nkey_seed, strlen(auth_config.nkey_seed)) : NULL;
-                auth_config.nkey_public = auth_config.nkey_public ? keep_in(kept_auth, auth_config.nkey_public, strlen(auth_config.nkey_public)) : NULL;
-                // Set legacy user/pass if using that method
-                if (config->method == NATS_AUTH_USER_PASS) {
-                    // user and pass are already set via constructor
-                }
             }
+        }
+
+        // Authenticates with the contents of a .creds file (user JWT and
+        // NKey seed). Same rules as set_auth(). False if the file does not
+        // hold both, or the seed does not decode.
+        bool set_creds(const char* creds) {
+            char* jwt = NULL;
+            char* seed = NULL;
+            if (!NATSUtil::parse_creds_file(creds, &jwt, &seed)) {
+                last_error_code = NATS_ERR_INVALID_CONFIG;
+                return false;
+            }
+            uint8_t raw[32];
+            bool ok = NATSNKeys::decode_seed(seed, raw, NULL);
+            NATSUtil::secure_zero(raw, sizeof(raw));
+            if (ok) {
+                nats_auth_config_t a = {};
+                a.method = NATS_AUTH_CREDENTIALS;
+                a.jwt = jwt;
+                a.nkey_seed = seed;
+                set_auth(&a);
+            } else {
+                last_error_code = NATS_ERR_INVALID_CONFIG;
+            }
+            NATSUtil::secure_free(jwt);
+            NATSUtil::secure_free(seed);
+            return ok;
         }
 
         /**
@@ -1156,7 +1180,16 @@ class NATS {
             }
         }
 
+        // Holds a recursive mutex for a scope.
+        struct AuthLock {
+            SemaphoreHandle_t m;
+            explicit AuthLock(SemaphoreHandle_t m) : m(m) { if (m != NULL) xSemaphoreTakeRecursive(m, portMAX_DELAY); }
+            ~AuthLock() { if (m != NULL) xSemaphoreGiveRecursive(m); }
+        };
+
         void send_connect() {
+            // set_auth() may run on another task: hold its lock while reading auth_config.
+            AuthLock lock(state_mutex);
             // Build CONNECT JSON with appropriate auth fields
             // Include headers:true to enable HPUB/HMSG support
             // Include no_responders:true to get fast failure on request/reply with no subscribers
@@ -1226,13 +1259,6 @@ class NATS {
 
                 case NATS_AUTH_NKEY:
                 case NATS_AUTH_CREDENTIALS:
-                    // Validate NKey auth requirements
-                    if (auth_config.nkey_seed != NULL && auth_config.sign_fn == NULL) {
-                        ESP_LOGE(tag, "NKey auth requires sign_fn callback");
-                        last_error_code = NATS_ERR_INVALID_CONFIG;
-                        NATSUtil::secure_free(buf);
-                        return;
-                    }
                     if (auth_config.nkey_seed != NULL && server_nonce[0] == '\0') {
                         ESP_LOGW(tag, "NKey auth: no server nonce received, signature will be skipped");
                     }
@@ -1248,19 +1274,21 @@ class NATS {
                         offset += n;
                     }
                     // NKey signature (sign server nonce with seed)
-                    if (auth_config.nkey_seed != NULL && auth_config.sign_fn != NULL && server_nonce[0] != '\0') {
-                        if (auth_config.nkey_public == NULL) {
-                            ESP_LOGE(tag, "NKey auth requires nkey_public key");
+                    if (auth_config.nkey_seed != NULL && server_nonce[0] != '\0') {
+                        // With a JWT the server takes the public key from it;
+                        // without one it needs "nkey".
+                        char nkey_public[64] = "";
+                        if (auth_config.jwt == NULL &&
+                            !NATSNKeys::public_key(auth_config.nkey_seed, nkey_public, sizeof(nkey_public))) {
+                            ESP_LOGE(tag, "NKey seed does not decode");
                             last_error_code = NATS_ERR_INVALID_CONFIG;
                             NATSUtil::secure_free(buf);
                             return;
                         }
                         uint8_t signature[64];
-                        size_t sig_len = 0;
-                        if (auth_config.sign_fn(
-                                (const uint8_t*)server_nonce, strlen(server_nonce),
-                                signature, &sig_len,
-                                auth_config.nkey_seed)) {
+                        size_t sig_len = 64;
+                        if (NATSNKeys::sign(auth_config.nkey_seed,
+                                (const uint8_t*)server_nonce, strlen(server_nonce), signature)) {
                             if (sig_len != 64) {
                                 ESP_LOGE(tag, "NKey signature has unexpected length: %zu (expected 64)", sig_len);
                             } else {
@@ -1279,9 +1307,9 @@ class NATS {
                                     }
                                     offset += n;
                                     // Include nkey public key
-                                    if (auth_config.nkey_public != NULL) {
+                                    if (nkey_public[0] != '\0') {
                                         int n2 = snprintf(buf + offset, buf_size - offset,
-                                            ",\"nkey\":\"%s\"", auth_config.nkey_public);
+                                            ",\"nkey\":\"%s\"", nkey_public);
                                         if (n2 < 0 || (size_t)n2 >= (buf_size - (size_t)offset)) {
                                             ESP_LOGE(tag, "CONNECT buffer overflow");
                                             NATSUtil::secure_free(buf);

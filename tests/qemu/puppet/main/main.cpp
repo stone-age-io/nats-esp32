@@ -8,7 +8,9 @@
 //   connect <host> <port> [user=<b64>] [pass=<b64>] [ca=<b64 pem>]
 //           [cert=<b64 pem>] [key=<b64 pem>] [name=<tls server name>]
 //           [bundle=1] [insecure=1] [ping=<ms>] [inbox=<prefix>] [domain=<js domain>]
+//           [creds=<b64 .creds file>] [seed=<b64 nkey seed>]
 //   disconnect                          (stays closed: no reconnect)
+//   setcreds <b64 .creds file>          replace the credential while running
 //   kvget <bucket> <key> <timeout ms>   -> @ok, then a reply, noresponders or timeout event
 //   service <name> <version>            -> @ok <id>: endpoints echo, fail, and grp.ping
 //   sub <subject>                       -> @ok <sid>
@@ -70,6 +72,8 @@ static char* opt_ca = NULL;
 static char* opt_cert = NULL;
 static char* opt_key = NULL;
 static char* opt_name = NULL;
+static char* opt_creds = NULL;
+static char* opt_seed = NULL;
 
 // ---------- output ----------
 
@@ -201,6 +205,8 @@ static void cmd_connect(char* args) {
         else if (strcmp(k, "ping") == 0) ping_ms = strtoul(v, NULL, 10);
         else if (strcmp(k, "inbox") == 0) inbox = v;
         else if (strcmp(k, "domain") == 0) domain = v;
+        else if (strcmp(k, "creds") == 0) replace(&opt_creds, unb64(v));
+        else if (strcmp(k, "seed") == 0) replace(&opt_seed, unb64(v));
         else {
             out("@err unknown option %s", k);
             return;
@@ -232,6 +238,18 @@ static void cmd_connect(char* args) {
     replace(&opt_key, NULL);
     replace(&opt_name, NULL);
     tls = {};
+    if (opt_creds != NULL && !nats->set_creds(opt_creds)) {
+        out("@err creds");
+        return;
+    }
+    if (opt_seed != NULL) {
+        nats_auth_config_t a = {};
+        a.method = NATS_AUTH_NKEY;
+        a.nkey_seed = opt_seed;
+        nats->set_auth(&a);
+    }
+    replace(&opt_creds, NULL);
+    replace(&opt_seed, NULL);
     nats->on_connect = on_connect;
     nats->on_disconnect = on_disconnect;
     nats->on_error = on_error;
@@ -365,6 +383,16 @@ static void cmd_service(char* args) {
     out("@ok %s", svc->id());
 }
 
+static void cmd_setcreds(char* args) {
+    char* creds64 = strtok(args, " ");
+    if (nats == NULL || creds64 == NULL) { out("@err usage"); return; }
+    char* creds = unb64(creds64);
+    bool ok = creds != NULL && nats->set_creds(creds);
+    replace(&creds, NULL);
+    if (ok) out("@ok");
+    else out("@err creds");
+}
+
 static void handle(char* line) {
     char* sp = strchr(line, ' ');
     char* args = sp ? sp + 1 : line + strlen(line);
@@ -387,6 +415,7 @@ static void handle(char* line) {
     else if (strcmp(line, "brequest") == 0) cmd_brequest(args);
     else if (strcmp(line, "kvget") == 0) cmd_kvget(args);
     else if (strcmp(line, "service") == 0) cmd_service(args);
+    else if (strcmp(line, "setcreds") == 0) cmd_setcreds(args);
     else if (strcmp(line, "subreq") == 0) cmd_subreq(args);
     else if (strcmp(line, "stat") == 0) {
         out("@ok heap_free=%u sockets=%d", (unsigned)esp_get_free_heap_size(), open_sockets());

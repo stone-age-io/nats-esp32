@@ -148,30 +148,13 @@ typedef enum {
 } nats_auth_method_t;
 
 /**
- * NKey signing callback
- * Called during CONNECT to sign the server's nonce
- *
- * @param nonce The server's challenge nonce (from INFO)
- * @param nonce_len Length of nonce
- * @param signature Output buffer for ed25519 signature (64 bytes)
- * @param sig_len Output: actual signature length (should be 64)
- * @param seed The NKey seed (ed25519 private key, starts with 'S')
- * @return true on success, false on failure
- */
-typedef bool (*nats_nkey_sign_fn)(const uint8_t* nonce, size_t nonce_len,
-                                   uint8_t* signature, size_t* sig_len,
-                                   const char* seed);
-
-/**
  * NATS authentication configuration
  */
 typedef struct {
     nats_auth_method_t method;     // Authentication method
     const char* token;             // Auth token (NATS_AUTH_TOKEN)
     const char* jwt;               // User JWT (NATS_AUTH_NKEY or NATS_AUTH_CREDENTIALS)
-    const char* nkey_seed;         // NKey seed for signing (NATS_AUTH_NKEY or NATS_AUTH_CREDENTIALS)
-    const char* nkey_public;       // Public NKey sent as "nkey" in CONNECT (NATS_AUTH_NKEY or NATS_AUTH_CREDENTIALS)
-    nats_nkey_sign_fn sign_fn;     // Nonce-signing callback (required for NATS_AUTH_NKEY and NATS_AUTH_CREDENTIALS)
+    const char* nkey_seed;         // NKey seed ("SU..."): the client signs the server's nonce with it
 } nats_auth_config_t;
 
 #endif // ESPIDF_NATS_TYPES_H

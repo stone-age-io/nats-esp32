@@ -55,7 +55,10 @@ address. Nothing in this fork has yet been verified by hand on a board.
 | Multiple servers with failover | Unverified | |
 | DNS hostnames | Unverified | |
 | The client runs its own task: reads, PINGs, reconnects and callbacks, while the application publishes from another | Tested | every scenario: the puppet never drives the client |
-| Token, NKey and JWT authentication | Unverified | |
+| `.creds` file (JWT and NKey seed), signed on the device | Tested | `TestCredsFile`, `tests/host/test_nkeys.cpp` |
+| NKey seed alone; an unknown seed refused | Tested | `TestNKeySeed` |
+| Revoked user: auth disconnect, credential replaced with `set_creds`, reconnect | Tested | `TestCredentialReplaced` |
+| Token authentication | Unverified | |
 | WebSocket (`ws://`, `wss://`) | Unverified, builds only | |
 | JetStream domain (`set_jetstream_domain`) for KV and JetStream API requests | Tested | `TestJetStreamDomain` |
 | JetStream publish with ack, deduplication | Unverified; ack parser unit tested | `test_pub_ack_*` |
@@ -476,6 +479,25 @@ Endpoints use queue group `q` unless given another, so several devices can
 serve one subject. Handlers run on the client task and must respond before
 they return.
 
+### Authentication with a .creds file or an NKey
+
+```c
+nats.set_creds(creds_text);        // the contents of a .creds file: JWT and seed
+
+nats_auth_config_t a = {};         // or a bare NKey seed
+a.method = NATS_AUTH_NKEY;
+a.nkey_seed = "SUA...";
+nats.set_auth(&a);
+```
+
+The client derives the public key and signs the server's nonce itself
+(Ed25519, with libsodium from the component registry). Strings are copied.
+
+Both can be called while the client runs. When the server expires or
+revokes the credential, `on_disconnect` gets `NATS_DISCONNECT_AUTH` with the
+server's text, the client keeps retrying, and the next attempt after
+`set_creds()` uses the new one: a device recovers without a restart.
+
 ### The client task
 
 The client runs on its own FreeRTOS task, started by the first `connect()`.
@@ -704,7 +726,7 @@ no longer accepts from a dropped link:
 ```c
 nats.on_disconnect = [](nats_disconnect_reason_t reason, const char* text) {
     switch (reason) {
-        case NATS_DISCONNECT_AUTH:         // e.g. the JWT expired: text has the server's words
+        case NATS_DISCONNECT_AUTH:         // expired or revoked: text has the server's words
             break;                         // set a new credential before the next attempt
         case NATS_DISCONNECT_STALE:        // the server stopped answering PINGs
         case NATS_DISCONNECT_NETWORK:      // the link failed or closed
@@ -836,6 +858,7 @@ Common configuration options can be customized by defining them before including
 ## Version History
 
 ### 2.0.0 (in progress)
+- **NKey signing is built in.** A `.creds` file (`set_creds()`) or a seed is enough; `sign_fn` and `nkey_public` are gone. `set_auth()` and `set_creds()` are safe while the client reconnects.
 - **Services:** `NATSService` implements the micro protocol (ADR-32).
 - **`set_jetstream_domain()`** sends KV and JetStream API requests to `$JS.<domain>.API`.
 - **`request()` blocks** and returns the reply, `NATS_ERR_TIMEOUT` or `NATS_ERR_NO_RESPONDERS`. The old asynchronous `request()`, which had no timeout, is gone: use `request_with_timeout()`.

@@ -16,4 +16,10 @@ dependencies:
     public: true
     rules:
       - if: "idf_version >= 6.0.0"
+  # Ed25519 for NKey and .creds auth (nkeys.h). ESP-IDF moved libsodium to
+  # the registry in v5.0. Public: nkeys.h, which nats_client.h includes,
+  # includes sodium.h.
+  espressif/libsodium:
+    version: ">=1.0.20"
+    public: true
 url: https://github.com/stone-age-io/nats-esp32

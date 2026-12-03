@@ -12,6 +12,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/micro"
+	"github.com/nats-io/nkeys"
 )
 
 // Issue 0.3: TCP, publish, subscribe, request/reply.
@@ -535,4 +536,71 @@ func TestService(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Issue 4.1: a .creds file is enough to connect: the client signs the
+// server's nonce itself.
+func TestCredsFile(t *testing.T) {
+	a := startOperatorServer(t)
+	_, peerJWT, peerSeed, _ := a.user()
+	peer := a.s.peer(t, nats.UserJWTAndSeed(peerJWT, string(peerSeed)))
+	_, _, _, creds := a.user()
+
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(a.s, "creds="+b64(string(creds))))
+
+	sub, err := peer.SubscribeSync("from.device")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.Flush()
+	d.must("pub from.device " + b64("signed in"))
+	if m, err := sub.NextMsg(10 * time.Second); err != nil || string(m.Data) != "signed in" {
+		t.Fatalf("got %v, %v", m, err)
+	}
+}
+
+// Issue 4.1: a bare NKey seed is enough too; the client derives the public
+// key. A seed the server does not know is refused.
+func TestNKeySeed(t *testing.T) {
+	known, _ := nkeys.CreateUser()
+	knownPub, _ := known.PublicKey()
+	knownSeed, _ := known.Seed()
+	stranger, _ := nkeys.CreateUser()
+	strangerSeed, _ := stranger.Seed()
+	s := startServer(t, func(o *server.Options) {
+		o.Nkeys = []*server.NkeyUser{{Nkey: knownPub}}
+	})
+	d := bootDevice(t)
+	d.checkSockets()
+
+	if r := d.do(connectArgs(s, "seed="+b64(string(strangerSeed)))); !strings.HasPrefix(r, "@err") {
+		t.Fatalf("an unknown seed connected: %s", r)
+	}
+	d.must(connectArgs(s, "seed="+b64(string(knownSeed))))
+}
+
+// Issue 4.2: the user is revoked while connected. The disconnect says auth,
+// with the server's text; the application sets a new credential, and the
+// client reconnects with it, without being told to.
+func TestCredentialReplaced(t *testing.T) {
+	a := startOperatorServer(t)
+	oldPub, _, _, oldCreds := a.user()
+	_, _, _, newCreds := a.user()
+
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(a.s, "creds="+b64(string(oldCreds))))
+
+	a.revoke(oldPub)
+	e := d.event("disconnected", 15*time.Second)
+	f := strings.Fields(e)
+	if len(f) < 3 || f[1] != "auth" || !strings.Contains(unb64(t, f[2]), "Revoked") {
+		t.Fatalf("want an auth disconnect naming the revocation, got: %s", e)
+	}
+
+	d.must("setcreds " + b64(string(newCreds)))
+	d.event("connected", 45*time.Second)
+	d.must("flush")
 }

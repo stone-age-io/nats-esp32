@@ -23,8 +23,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nkeys"
 )
 
 // From inside QEMU's user-mode network, the host is 10.0.2.2.
@@ -114,6 +116,82 @@ func (s *testServer) peer(t *testing.T, opts ...nats.Option) *nats.Conn {
 	}
 	t.Cleanup(nc.Close)
 	return nc
+}
+
+// ---------- operator mode (JWT) ----------
+
+// account is one account under a test operator, with the server that trusts
+// them.
+type account struct {
+	t      *testing.T
+	s      *testServer
+	key    nkeys.KeyPair
+	pub    string
+	claims *jwt.AccountClaims
+	op     nkeys.KeyPair
+}
+
+// startOperatorServer runs a server that trusts a fresh operator, with one
+// account in a memory resolver.
+func startOperatorServer(t *testing.T) *account {
+	t.Helper()
+	op, _ := nkeys.CreateOperator()
+	opPub, _ := op.PublicKey()
+	opJWT, err := jwt.NewOperatorClaims(opPub).Encode(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opClaims, err := jwt.DecodeOperatorClaims(opJWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, _ := nkeys.CreateAccount()
+	accPub, _ := acc.PublicKey()
+	ac := jwt.NewAccountClaims(accPub)
+	accJWT, err := ac.Encode(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := &server.MemAccResolver{}
+	if err := resolver.Store(accPub, accJWT); err != nil {
+		t.Fatal(err)
+	}
+	s := startServer(t, func(o *server.Options) {
+		o.TrustedOperators = []*jwt.OperatorClaims{opClaims}
+		o.AccountResolver = resolver
+	})
+	return &account{t: t, s: s, key: acc, pub: accPub, claims: ac, op: op}
+}
+
+// user makes a user in the account: its public key, JWT and .creds file.
+func (a *account) user() (pub, userJWT string, seed, creds []byte) {
+	a.t.Helper()
+	u, _ := nkeys.CreateUser()
+	pub, _ = u.PublicKey()
+	seed, _ = u.Seed()
+	userJWT, err := jwt.NewUserClaims(pub).Encode(a.key)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	creds, err = jwt.FormatUserConfig(userJWT, seed)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return pub, userJWT, seed, creds
+}
+
+// revoke revokes a user's JWTs and pushes the account to the server.
+func (a *account) revoke(userPub string) {
+	a.t.Helper()
+	a.claims.RevokeAt(userPub, time.Now().Add(2*time.Second))
+	if _, err := a.claims.Encode(a.op); err != nil {
+		a.t.Fatal(err)
+	}
+	acc, err := a.s.srv.LookupAccount(a.pub)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	a.s.srv.UpdateAccountClaims(acc, a.claims)
 }
 
 // ---------- certificates ----------
