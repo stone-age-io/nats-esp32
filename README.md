@@ -641,7 +641,7 @@ no longer accepts from a dropped link:
 ```c
 nats.on_disconnect = [](nats_disconnect_reason_t reason, const char* text) {
     switch (reason) {
-        case NATS_DISCONNECT_AUTH:         // expired, revoked or refused: text has the server's words
+        case NATS_DISCONNECT_AUTH:         // e.g. the JWT expired: text has the server's words
             break;                         // set a new credential before the next attempt
         case NATS_DISCONNECT_STALE:        // the server stopped answering PINGs
         case NATS_DISCONNECT_NETWORK:      // the link failed or closed
@@ -653,7 +653,9 @@ nats.on_disconnect = [](nats_disconnect_reason_t reason, const char* text) {
 };
 
 // Every -ERR, fatal or not. A refused subscribe is NATS_ERR_PERMISSION_VIOLATION
-// and the connection stays up.
+// and the connection stays up. A refused reconnect is NATS_ERR_AUTH_FAILED: a
+// server that drops a removed user on a config reload closes the connection with
+// no -ERR (a network disconnect), and only the reconnect says why.
 nats.on_error = [](nats_error_code_t code, const char* text) {
     ESP_LOGE(TAG, "%s: %s", nats.error_string(code), text);
 };

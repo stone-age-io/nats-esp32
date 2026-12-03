@@ -269,15 +269,22 @@ func TestDisconnectReasons(t *testing.T) {
 	}
 	d.noEvent("connected", 3*time.Second)
 
-	// The user is removed while connected: authentication, with the server's text.
+	// The user is removed while connected. On a config reload the server
+	// just closes the connection, with no -ERR, so the drop itself reads as
+	// network; the reconnect is then refused, and that error says auth, with
+	// the server's text. (A JWT that expires or is revoked gets an -ERR on the
+	// open connection, so its disconnect says auth: issue 4.2 tests that.)
 	d.must(connectArgs(s, user...))
 	s.reload(t, func(o *server.Options) {
 		o.Users = []*server.User{{Username: "someone-else", Password: "pw"}}
 	})
-	e := d.event("disconnected", 10*time.Second)
+	if e := d.event("disconnected", 10*time.Second); !strings.HasPrefix(e, "disconnected network ") {
+		t.Fatalf("want network for the drop, got: %s", e)
+	}
+	e := d.event("error ", 15*time.Second)
 	f := strings.Fields(e)
-	if len(f) < 3 || f[1] != "auth" || !strings.Contains(unb64(t, f[2]), "Authorization Violation") {
-		t.Fatalf("want auth with the server's text, got: %s", e)
+	if !strings.HasPrefix(e, "error Authentication failed ") || !strings.Contains(unb64(t, f[len(f)-1]), "Authorization Violation") {
+		t.Fatalf("want the reconnect refused as auth, with the server's text, got: %s", e)
 	}
 
 	// The server goes away: network.
