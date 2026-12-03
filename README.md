@@ -23,8 +23,8 @@ Each feature is one of:
 - **Unverified**: in the code and documented below, but nothing here checks it
   works. Treat it as untested until someone does.
 
-The QEMU tests run on ESP-IDF 5.5 (mbedTLS 3.x), target ESP32, dialling an IP
-address. Wi-Fi, real boards and a long run are checked by hand before each
+The QEMU tests run on ESP-IDF 5.5 (mbedTLS 3.x) and 6.0 (mbedTLS 4.x), target
+ESP32, dialling an IP address. Wi-Fi, real boards and a long run are checked by hand before each
 release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 
 | Feature | Status | Checked by |
@@ -69,7 +69,7 @@ release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 | Drain | Unverified | |
 | Connection metrics, `last_error()` | Unverified | |
 | Callbacks as `std::function` (lambdas that capture, member functions) | Tested, free functions; member function builds | every scenario; `example/` |
-| Builds on ESP-IDF 5.5 and 6.0 for ESP32, ESP32-S3, ESP32-C6 | Tested | the `build` CI job |
+| Builds on ESP-IDF 5.5 and 6.0 for ESP32, ESP32-C3, ESP32-S3, ESP32-C6 | Tested | the `build` CI job |
 
 JetStream and Key-Value work on streams, consumers and buckets that already
 exist: an admin creates them (for example with the `nats` CLI), not the device.
