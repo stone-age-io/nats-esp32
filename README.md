@@ -111,7 +111,6 @@ The library is modularized into separate headers for better maintainability and 
 - **`include/espidf_nats/types.h`** - Type definitions (transport types, structs, enums)
 - **`include/espidf_nats/subscription.h`** - Subscription management
 - **`include/espidf_nats/transport.h`** - Abstract transport interface
-- **`include/espidf_nats/tcp_transport.h`** - TCP/TLS transport implementation
 - **`include/espidf_nats/ws_transport.h`** - WebSocket transport implementation (optional)
 - **`include/espidf_nats/nats_client.h`** - Main NATS client class
 

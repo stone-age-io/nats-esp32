@@ -22,7 +22,6 @@
  * the NATS protocol logic from the underlying transport mechanism.
  *
  * Implementations:
- * - TcpTransport: TCP/TLS transport using BSD sockets and esp-tls
  * - WebSocketTransport: WebSocket transport using esp_websocket_client
  */
 class NatsTransport {

@@ -28,7 +28,7 @@ endif()
 
 idf_component_register(
     INCLUDE_DIRS include
-    REQUIRES esp-tls lwip ${CJSON_REQUIRES} ${OPTIONAL_REQUIRES}
+    REQUIRES mbedtls lwip ${CJSON_REQUIRES} ${OPTIONAL_REQUIRES}
 )
 
 # Define CONFIG_ESP_WEBSOCKET_CLIENT_ENABLE if WebSocket component is available

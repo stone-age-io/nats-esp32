@@ -13,7 +13,6 @@
 #include <unistd.h>
 #include <cJSON.h>
 #include <esp_log.h>
-#include <esp_tls.h>
 #include <mbedtls/build_info.h>
 #include <mbedtls/ssl.h>
 #if MBEDTLS_VERSION_NUMBER < 0x04000000
@@ -30,7 +29,6 @@
 #include "types.h"
 #include "subscription.h"
 #include "transport.h"
-#include "tcp_transport.h"
 
 // Auto-detect esp_websocket_client availability using __has_include (C++17)
 // This is more reliable than CMake-defined macros for managed components
@@ -71,12 +69,9 @@ class NATS {
         NatsTransport* transport;
         bool owns_transport;  // true if NATS owns the transport (delete in destructor)
 
-        // Legacy TCP/TLS members (used when transport is NULL)
-        // TODO(#6): Remove legacy socket path; always use NatsTransport abstraction.
-        //           This will eliminate ~1500 lines of duplicated TCP/TLS/STARTTLS code
-        //           that already exists in tcp_transport.h
+        // TCP and TLS (when transport is NULL). TLS is the NATS STARTTLS
+        // upgrade, done with mbedTLS directly. WebSocket uses a transport.
         int sockfd;
-        esp_tls_t* tls;
         // mbedtls contexts for STARTTLS upgrade
         mbedtls_ssl_context* mbedtls_ssl;
         mbedtls_ssl_config* mbedtls_conf;
@@ -155,7 +150,6 @@ class NATS {
             transport(NULL),
             owns_transport(false),
             sockfd(-1),
-            tls(NULL),
             mbedtls_ssl(NULL),
             mbedtls_conf(NULL),
             mbedtls_cacert(NULL),
@@ -259,7 +253,6 @@ class NATS {
             transport(NULL),
             owns_transport(false),
             sockfd(-1),
-            tls(NULL),
             mbedtls_ssl(NULL),
             mbedtls_conf(NULL),
             mbedtls_cacert(NULL),
@@ -431,7 +424,6 @@ class NATS {
                                 const char* user = NULL,
                                 const char* pass = NULL,
                                 const nats_tls_config_t* tls_cfg = NULL) {
-            // Use existing constructor which creates TcpTransport internally
             return new NATS(hostname, port, user, pass, tls_cfg);
         }
 
@@ -750,23 +742,6 @@ class NATS {
                     }
                     total_sent += (size_t)ret;
                 }
-            } else if (tls_config.enabled && tls != NULL) {
-                size_t total_sent = 0;
-                ret = 0;
-                while (total_sent < len) {
-                    ret = esp_tls_conn_write(tls, (const char*)data + total_sent, len - total_sent);
-                    if (NATS_TLS_IS_RETRYABLE(ret)) {
-                        vTaskDelay(pdMS_TO_TICKS(10));
-                        continue;
-                    }
-                    if (ret < 0) {
-                        ESP_LOGE(tag, "TLS write failed: %d", (int)ret);
-                        last_error_code = NATS_ERR_SOCKET_FAILED;
-                        success = false;
-                        break;
-                    }
-                    total_sent += (size_t)ret;
-                }
             } else {
                 if (sockfd < 0) {
                     if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
@@ -788,7 +763,6 @@ class NATS {
             return success;
         }
 
-        // TODO(#6): Remove legacy socket send path - use transport->send_line()
         void send(const char* msg) {
             if (msg == NULL) return;
             size_t len = strlen(msg);
@@ -813,25 +787,12 @@ class NATS {
             // Protect TLS/socket I/O operations with io_mutex
             if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
 
-            // mbedtls/esp-tls writes may return short or WANT_READ/WANT_WRITE
+            // mbedtls writes may return short or WANT_READ/WANT_WRITE
             // (esp. under TLS 1.3). Loop until all bytes flushed.
             auto write_all_mbedtls = [this](const unsigned char* p, size_t n) -> int {
                 size_t sent = 0;
                 while (sent < n) {
                     int r = mbedtls_ssl_write(mbedtls_ssl, p + sent, n - sent);
-                    if (NATS_TLS_IS_RETRYABLE(r)) {
-                        vTaskDelay(pdMS_TO_TICKS(10));
-                        continue;
-                    }
-                    if (r < 0) return r;
-                    sent += (size_t)r;
-                }
-                return (int)sent;
-            };
-            auto write_all_esp_tls = [this](const char* p, size_t n) -> int {
-                size_t sent = 0;
-                while (sent < n) {
-                    int r = esp_tls_conn_write(tls, p + sent, n - sent);
                     if (NATS_TLS_IS_RETRYABLE(r)) {
                         vTaskDelay(pdMS_TO_TICKS(10));
                         continue;
@@ -852,20 +813,6 @@ class NATS {
                     ret = write_all_mbedtls((const unsigned char*)NATS_CR_LF, strlen(NATS_CR_LF));
                     if (ret < 0) {
                         ESP_LOGE(tag, "mbedtls write CRLF failed: %d", (int)ret);
-                        last_error_code = NATS_ERR_SOCKET_FAILED;
-                        need_disconnect = true;
-                    }
-                }
-            } else if (tls_config.enabled && tls != NULL) {
-                ret = write_all_esp_tls(msg, len);
-                if (ret < 0) {
-                    ESP_LOGE(tag, "TLS write failed: %d", (int)ret);
-                    last_error_code = NATS_ERR_SOCKET_FAILED;
-                    need_disconnect = true;
-                } else {
-                    ret = write_all_esp_tls(NATS_CR_LF, strlen(NATS_CR_LF));
-                    if (ret < 0) {
-                        ESP_LOGE(tag, "TLS write CRLF failed: %d", (int)ret);
                         last_error_code = NATS_ERR_SOCKET_FAILED;
                         need_disconnect = true;
                     }
@@ -902,7 +849,6 @@ class NATS {
             metrics.bytes_sent += len + strlen(NATS_CR_LF);
         }
 
-        // TODO(#6): Remove legacy socket send_binary path
         void send_binary(const uint8_t* data, size_t len) {
             if (data == NULL || len == 0) return;
             ssize_t ret;
@@ -938,37 +884,6 @@ class NATS {
                     } while (true);
                     if (ret < 0) {
                         ESP_LOGE(tag, "mbedtls write CRLF failed: %d", (int)ret);
-                        last_error_code = NATS_ERR_SOCKET_FAILED;
-                        need_disconnect = true;
-                    }
-                }
-            } else if (tls_config.enabled && tls != NULL) {
-                size_t total_sent = 0;
-                while (total_sent < len) {
-                    ret = esp_tls_conn_write(tls, data + total_sent, len - total_sent);
-                    if (NATS_TLS_IS_RETRYABLE(ret)) {
-                        vTaskDelay(pdMS_TO_TICKS(10));
-                        continue;
-                    }
-                    if (ret <= 0) {
-                        ESP_LOGE(tag, "TLS write failed: %d", (int)ret);
-                        last_error_code = NATS_ERR_SOCKET_FAILED;
-                        need_disconnect = true;
-                        break;
-                    }
-                    total_sent += ret;
-                }
-                if (!need_disconnect) {
-                    do {
-                        ret = esp_tls_conn_write(tls, NATS_CR_LF, 2);
-                        if (NATS_TLS_IS_RETRYABLE(ret)) {
-                            vTaskDelay(pdMS_TO_TICKS(10));
-                            continue;
-                        }
-                        break;
-                    } while (true);
-                    if (ret < 0) {
-                        ESP_LOGE(tag, "TLS write CRLF failed: %d", (int)ret);
                         last_error_code = NATS_ERR_SOCKET_FAILED;
                         need_disconnect = true;
                     }
@@ -1216,7 +1131,6 @@ class NATS {
             NATSUtil::secure_free(buf);
         }
 
-        // TODO(#6): Remove legacy socket read_bytes path - use transport->read_bytes()
         /**
          * Read exactly n bytes from socket (for binary payloads like MSG/HMSG)
          * Does NOT interpret \r or \n specially - reads raw bytes
@@ -1258,8 +1172,6 @@ class NATS {
 
                 if (using_mbedtls_directly && mbedtls_ssl != NULL) {
                     ret = mbedtls_ssl_read(mbedtls_ssl, (unsigned char*)(buf + total_read), to_read);
-                } else if (tls_config.enabled && tls != NULL) {
-                    ret = esp_tls_conn_read(tls, buf + total_read, to_read);
                 } else {
                     ret = ::recv(sockfd, buf + total_read, to_read, 0);
                 }
@@ -1289,7 +1201,6 @@ class NATS {
             return buf;
         }
 
-        // TODO(#6): Remove legacy socket skip_bytes path - use transport->skip_bytes()
         /**
          * Skip exactly n bytes from socket (consume trailing \r\n after payloads)
          */
@@ -1314,8 +1225,6 @@ class NATS {
 
                 if (using_mbedtls_directly && mbedtls_ssl != NULL) {
                     ret = mbedtls_ssl_read(mbedtls_ssl, (unsigned char*)discard, to_read);
-                } else if (tls_config.enabled && tls != NULL) {
-                    ret = esp_tls_conn_read(tls, discard, to_read);
                 } else {
                     ret = ::recv(sockfd, discard, to_read, 0);
                 }
@@ -1339,7 +1248,6 @@ class NATS {
             if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
         }
 
-        // TODO(#6): Remove legacy socket readline path - use transport->read_line()
         char* client_readline(size_t cap = 128) {
             // Use transport if available
             if (transport != NULL && transport->is_connected()) {
@@ -1374,8 +1282,6 @@ class NATS {
             while (true) {
                 if (using_mbedtls_directly && mbedtls_ssl != NULL) {
                     ret = mbedtls_ssl_read(mbedtls_ssl, (unsigned char*)&c, 1);
-                } else if (tls_config.enabled && tls != NULL) {
-                    ret = esp_tls_conn_read(tls, &c, 1);
                 } else {
                     ret = ::recv(sockfd, &c, 1, 0);
                 }
@@ -1475,11 +1381,10 @@ class NATS {
                 }
 
                 // NATS STARTTLS: Upgrade to TLS if server requires it and TLS is configured.
-                // Guard against upgrading a connection that's already TLS: if tls (esp-tls
-                // handle) is set, or mbedtls direct is in use, we're already encrypted —
-                // attempting upgrade_to_tls() on a TLS socket fails and wedges reconnect.
+                // Guard against upgrading a connection that's already TLS: an async
+                // INFO arrives after the upgrade, and upgrading twice wedges reconnect.
                 if (server_tls_required && transport == NULL) {
-                    bool already_tls = (tls != NULL) || using_mbedtls_directly;
+                    bool already_tls = using_mbedtls_directly;
                     if (already_tls) {
                         ESP_LOGI(tag, "Server requires TLS - already secured (native TLS)");
                     } else {
@@ -2139,7 +2044,6 @@ class NATS {
         }
 
     private:
-        // TODO(#6): Remove - duplicated in TcpTransport
         static int mbedtls_net_send_cb(void* ctx, const unsigned char* buf, size_t len) {
             int fd = *((int*)ctx);
             int ret = ::send(fd, buf, len, 0);
@@ -2163,8 +2067,6 @@ class NATS {
             }
             return ret;
         }
-
-        // TODO(#6): Remove - duplicated in TcpTransport::cleanup_mbedtls()
         void cleanup_mbedtls() {
             if (mbedtls_ssl) {
                 mbedtls_ssl_free(mbedtls_ssl);
@@ -2195,9 +2097,6 @@ class NATS {
 #endif
             using_mbedtls_directly = false;
         }
-
-        // TODO(#6): Remove - duplicated in TcpTransport::upgrade_to_tls()
-        //           Legacy STARTTLS path missing crt_bundle_attach support
         bool upgrade_to_tls() {
             if (!tls_config.enabled || sockfd < 0) {
                 return false;
@@ -2423,8 +2322,6 @@ class NATS {
             connect_state = DISCONNECTED;
             return false;
         }
-
-        // TODO(#6): Remove - duplicated in TcpTransport::try_connect_to_host()
         bool try_connect_to_server(const nats_server_t& server) {
             // NATS uses STARTTLS style: always connect plain TCP first,
             // then upgrade to TLS after receiving INFO with tls_required
@@ -2559,11 +2456,6 @@ class NATS {
                         // Check for incoming data (INFO message from server)
                         if (sockfd >= 0) {
                             int fd_to_check = sockfd;
-                            if (tls_config.enabled && tls != NULL) {
-                                if (esp_tls_get_conn_sockfd(tls, &fd_to_check) != ESP_OK) {
-                                    break;
-                                }
-                            }
                             fd_set rfds;
                             struct timeval tv = {0, 100000};  // 100ms timeout
                             FD_ZERO(&rfds);
@@ -2631,11 +2523,6 @@ class NATS {
             // Clean up mbedtls resources (STARTTLS mode)
             if (using_mbedtls_directly) {
                 cleanup_mbedtls();
-            }
-
-            if (tls_config.enabled && tls != NULL) {
-                esp_tls_conn_destroy(tls);
-                tls = NULL;
             }
 
             if (sockfd >= 0) {
@@ -3986,12 +3873,6 @@ class NATS {
                 // Handle legacy sockfd-based connections (TCP/TLS)
                 else if (sockfd >= 0) {
                     int fd_to_check = sockfd;
-                    if (tls_config.enabled && tls != NULL) {
-                        if (esp_tls_get_conn_sockfd(tls, &fd_to_check) != ESP_OK) {
-                            return false;
-                        }
-                    }
-
                     fd_set rfds;
                     struct timeval tv = {0, 10000}; // 10ms timeout
                     FD_ZERO(&rfds);
@@ -4114,14 +3995,6 @@ class NATS {
             // Legacy socket-based processing
             if (sockfd >= 0) {
                 int fd_to_check = sockfd;
-
-                // For TLS connections, get the underlying socket descriptor
-                if (tls_config.enabled && tls != NULL) {
-                    if (esp_tls_get_conn_sockfd(tls, &fd_to_check) != ESP_OK) {
-                        disconnect();
-                        return;
-                    }
-                }
 
                 fd_set rfds;
                 struct timeval tv = {0, 0};

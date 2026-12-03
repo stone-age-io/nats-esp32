@@ -35,7 +35,6 @@
  * - types.h: Type definitions (structs, enums, transport types)
  * - subscription.h: Subscription management
  * - transport.h: Abstract transport interface
- * - tcp_transport.h: TCP/TLS transport implementation
  * - ws_transport.h: WebSocket transport implementation (optional)
  * - nats_client.h: Main NATS client class
  */
