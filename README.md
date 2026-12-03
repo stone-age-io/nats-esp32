@@ -64,7 +64,7 @@ release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 | JetStream domain (`set_jetstream_domain`) for KV and JetStream API requests | Tested | `TestJetStreamDomain` |
 | JetStream publish with ack, deduplication | Tested | `TestJetStreamPublish`, `test_pub_ack_*` |
 | JetStream fetch, ack, nak, nak with a delay | Tested | `TestJetStreamFetch` |
-| Key-Value get, put, delete, watch | Tested | `TestJetStreamDomain` (get), `TestKeyValue` |
+| Key-Value get (a direct get, scopeable per key), put, delete, watch | Tested | `TestJetStreamDomain`, `TestKeyValue` |
 | Offline message buffering, replayed on reconnect | Tested | `TestServerRestart` |
 | Connection metrics: the reconnection count (`get_metrics`) | Tested | `TestServerRestart`, `TestWebSocket` |
 | Callbacks as `std::function` (lambdas that capture, member functions) | Tested, free functions; member function builds | every scenario; `example/` |
@@ -613,12 +613,14 @@ nats.kv_put(
     5000
 );
 
-// Get a value
+// Get a value: a direct get, so a NATS role can allow a device only its own
+// keys ($JS.API.DIRECT.GET.KV_<bucket>.$KV.<bucket>.<key>)
 nats.kv_get(
     "device-config",                    // bucket name
     "wifi_ssid",                        // key
     [](NATS::msg e) {
-        // Parse JSON response to extract value
+        // The value itself. A key never set is status 404 (e.status); a
+        // deleted one is empty, with a KV-Operation: DEL header.
         ESP_LOGI(TAG, "Got value: %.*s", e.size, e.data);
     },
     []() { ESP_LOGW(TAG, "Key not found or timeout"); },

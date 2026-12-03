@@ -3394,36 +3394,28 @@ class NATS {
 
         // ==================== Key-Value Store ====================
 
-        // Get value for a key from KV bucket
+        // The current value of a key: a direct get of the last message on
+        // $KV.<bucket>.<key>. The key is in the request subject
+        // ($JS.API.DIRECT.GET.KV_<bucket>.$KV.<bucket>.<key>), so a NATS role
+        // can allow a device its own keys and no others. The bucket must allow
+        // direct gets, which nats.go and nats.js turn on when they create one.
+        //
+        // response_cb gets the value itself as the message data. A key that
+        // was never set is status 404; a deleted or purged one is an empty
+        // message with a KV-Operation header of DEL or PURGE.
         int kv_get(const char* bucket, const char* key, sub_cb response_cb,
                   timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
             if (bucket == NULL || key == NULL) return -1;
             if (!connected) return -1;
 
-            // Request last message for subject $KV.<bucket>.<key>
-            const size_t json_size = 512;
-            char* json = (char*)malloc(json_size);
-            if (json == NULL) return -1;
-
-            // Escape user-supplied strings to prevent JSON injection
-            char escaped_bucket[256];
-            json_escape(bucket, escaped_bucket, sizeof(escaped_bucket));
-            char escaped_key[256];
-            json_escape(key, escaped_key, sizeof(escaped_key));
-
-            int offset = snprintf(json, json_size, "{\"last_by_subj\":\"$KV.%s.%s\"}", escaped_bucket, escaped_key);
-            if (offset >= (int)json_size) { free(json); return -1; }
-
-            char stream_name[1024];
-            snprintf(stream_name, sizeof(stream_name), "KV_%s", bucket);
-
-            char api_subject[1024];
-            int ret = snprintf(api_subject, sizeof(api_subject), "%s.STREAM.MSG.GET.%s", js_api, stream_name);
-            if (ret >= (int)sizeof(api_subject)) { free(json); return -1; }
-
-            int sid = request_with_timeout(api_subject, json, response_cb, timeout_ms, on_timeout, 1);
-            free(json);
-            return sid;
+            char api_subject[512];
+            int ret = snprintf(api_subject, sizeof(api_subject), "%s.DIRECT.GET.KV_%s.$KV.%s.%s",
+                               js_api, bucket, bucket, key);
+            if (ret < 0 || ret >= (int)sizeof(api_subject)) {
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return -1;
+            }
+            return request_with_timeout(api_subject, "", response_cb, timeout_ms, on_timeout, 1);
         }
 
         // Put a key-value pair into KV bucket

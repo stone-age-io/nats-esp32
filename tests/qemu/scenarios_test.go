@@ -452,13 +452,8 @@ func TestJetStreamDomain(t *testing.T) {
 	d.must(connectArgs(s, "domain=hub"))
 	d.must("kvget cfg mode 5000")
 	f := strings.Fields(d.event("reply ", 10*time.Second))
-	var got struct {
-		Message struct {
-			Data []byte `json:"data"`
-		} `json:"message"`
-	}
-	if err := json.Unmarshal([]byte(unb64(t, f[1])), &got); err != nil || string(got.Message.Data) != "eco" {
-		t.Fatalf("kv get through domain hub: %q (%v)", unb64(t, f[1]), err)
+	if got := unb64(t, f[1]); got != "eco" {
+		t.Fatalf("kv get through domain hub: %q", got)
 	}
 
 	d.must(connectArgs(s, "domain=elsewhere"))
@@ -836,6 +831,16 @@ func TestKeyValue(t *testing.T) {
 	}
 	if e, err := kv.Get("mode"); err != nil || string(e.Value()) != "eco" {
 		t.Fatalf("after put: %v, %v", e, err)
+	}
+
+	// Get is a direct get: the reply is the value. A key never set is a 404.
+	d.must("kvget cfg mode 5000")
+	if f := strings.Fields(d.event("reply ", 10*time.Second)); unb64(t, f[1]) != "eco" {
+		t.Fatalf("kv get: %v", f)
+	}
+	d.must("kvget cfg nothing 5000")
+	if f := strings.Fields(d.event("reply ", 10*time.Second)); len(f) < 3 || !strings.Contains(unb64(t, f[2]), " 404") {
+		t.Fatalf("kv get of a missing key: %v", f)
 	}
 
 	d.must("kvwatch cfg mode")
