@@ -4,6 +4,7 @@
 #include "util.h"
 #include "headers.h"
 #include <functional>
+#include <string>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -29,6 +30,13 @@ struct nats_msg_t {
 // state or `this`, or std::bind of a member function. They run on the task
 // that calls process().
 typedef std::function<void(nats_msg_t)> sub_cb;
+
+// A reply to a blocking request(), copied: it outlives the receive buffer.
+struct NATSReply {
+    int status = 0;          // from the header line, 0 if none
+    std::string data;
+    std::string headers;     // the raw block; read it with NATSHeaders
+};
 typedef std::function<void()> timeout_cb;
 
 /**

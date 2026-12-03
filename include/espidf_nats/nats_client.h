@@ -27,6 +27,8 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <freertos/event_groups.h>
+#include <memory>
+#include <string>
 #include "config.h"
 #include "util.h"
 #include "types.h"
@@ -3175,18 +3177,49 @@ class NATS {
             xSemaphoreGiveRecursive(mutex);
         }
 
-        int request(const char* subject, const char* msg, sub_cb cb, const int max_wanted = 1) {
-            if (subject == NULL || subject[0] == 0) return -1;
-            if (!connected) return -1;
-            char* inbox = generate_inbox_subject();
-            if (inbox == NULL) {
-                ESP_LOGE(tag, "Failed to generate inbox subject");
-                return -1;
+        // Sends a request and blocks the calling task until the reply, a
+        // timeout or no responders. Returns NATS_ERR_NONE with the reply in
+        // *reply (which may be NULL), NATS_ERR_TIMEOUT, NATS_ERR_NO_RESPONDERS,
+        // or another error if it could not be sent. From a callback, which
+        // runs on the client task that would deliver the reply, it returns
+        // NATS_ERR_ON_CLIENT_TASK instead of deadlocking: use
+        // request_with_timeout() there.
+        nats_error_code_t request(const char* subject, const char* msg, NATSReply* reply,
+                                  unsigned long timeout_ms = 5000) {
+            if (on_client_task()) return NATS_ERR_ON_CLIENT_TASK;
+
+            // Shared with the callbacks, which may still run after this returns.
+            struct State {
+                SemaphoreHandle_t done = xSemaphoreCreateBinary();
+                NATSReply reply;
+                bool timed_out = false;
+                ~State() { if (done != NULL) vSemaphoreDelete(done); }
+            };
+            std::shared_ptr<State> st = std::make_shared<State>();
+            if (st->done == NULL) return NATS_ERR_OUT_OF_MEMORY;
+
+            int sid = request_with_timeout(subject, msg,
+                [st](nats_msg_t m) {
+                    st->reply.status = m.status;
+                    st->reply.data.assign(m.data != NULL ? m.data : "", m.data != NULL ? m.size : 0);
+                    st->reply.headers.assign(m.headers != NULL ? m.headers : "", m.headers != NULL ? m.header_size : 0);
+                    xSemaphoreGive(st->done);
+                },
+                timeout_ms,
+                [st]() {
+                    st->timed_out = true;
+                    xSemaphoreGive(st->done);
+                });
+            if (sid < 0) return last_error_code != NATS_ERR_NONE ? last_error_code : NATS_ERR_NOT_CONNECTED;
+
+            // The client task times the request out; the extra second is for
+            // a client task that has stopped.
+            if (xSemaphoreTake(st->done, pdMS_TO_TICKS(timeout_ms + 1000)) != pdTRUE || st->timed_out) {
+                return NATS_ERR_TIMEOUT;
             }
-            int sid = subscribe(inbox, cb, NULL, max_wanted);
-            publish(subject, msg, inbox);
-            free(inbox);
-            return sid;
+            if (st->reply.status == 503) return NATS_ERR_NO_RESPONDERS;
+            if (reply != NULL) *reply = std::move(st->reply);
+            return NATS_ERR_NONE;
         }
 
         int request_with_timeout(const char* subject, const char* msg, sub_cb cb, unsigned long timeout_ms, timeout_cb on_timeout = nullptr, const int max_wanted = 1) {
@@ -3426,6 +3459,9 @@ class NATS {
                 case NATS_ERR_OUT_OF_MEMORY: return "Out of memory";
                 case NATS_ERR_PERMISSION_VIOLATION: return "Permission violation";
                 case NATS_ERR_AUTH_FAILED: return "Authentication failed";
+                case NATS_ERR_TIMEOUT: return "Timeout";
+                case NATS_ERR_NO_RESPONDERS: return "No responders";
+                case NATS_ERR_ON_CLIENT_TASK: return "Called from a callback";
                 default: return "Unknown error";
             }
         }

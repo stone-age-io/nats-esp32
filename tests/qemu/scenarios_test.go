@@ -381,3 +381,40 @@ func TestPublishHeaders(t *testing.T) {
 		t.Fatalf("a header value with CRLF was accepted: %s", r)
 	}
 }
+
+// Issue 3.2: a blocking request from a task other than the client's gets
+// each outcome: a reply, a timeout, no responders. From a callback it
+// returns an error at once instead of deadlocking.
+func TestBlockingRequest(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	if _, err := peer.Subscribe("svc.echo", func(m *nats.Msg) { _ = m.Respond(m.Data) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.SubscribeSync("svc.silent"); err != nil { // there, but never answers
+		t.Fatal(err)
+	}
+	_ = peer.Flush()
+
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+
+	if got := unb64(t, d.must("brequest svc.echo "+b64("hi")+" 5000")); got != "hi" {
+		t.Fatalf("reply %q", got)
+	}
+	if r := d.do("brequest svc.silent " + b64("hi") + " 1000"); r != "@err Timeout" {
+		t.Fatalf("want a timeout, got: %s", r)
+	}
+	if r := d.do("brequest nobody.home " + b64("hi") + " 5000"); r != "@err No responders" {
+		t.Fatalf("want no responders, got: %s", r)
+	}
+
+	d.must("subreq poke svc.echo")
+	d.must("flush")
+	_ = peer.Publish("poke", nil)
+	if e := d.event("subreq ", 5*time.Second); e != "subreq Called from a callback" {
+		t.Fatalf("a blocking request from a callback: %s", e)
+	}
+	d.must("flush") // the client task is still alive
+}

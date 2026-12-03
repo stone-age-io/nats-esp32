@@ -98,7 +98,10 @@ typedef enum {
     NATS_ERR_WEBSOCKET_SEND_FAILED,    // WebSocket send failed
     NATS_ERR_WEBSOCKET_HANDSHAKE_FAILED, // WebSocket handshake failed
     NATS_ERR_PERMISSION_VIOLATION,     // Server refused a publish or subscribe; still connected
-    NATS_ERR_AUTH_FAILED               // Server refused or ended the connection over authentication
+    NATS_ERR_AUTH_FAILED,              // Server refused or ended the connection over authentication
+    NATS_ERR_TIMEOUT,                  // No reply in time
+    NATS_ERR_NO_RESPONDERS,            // Nobody is subscribed to the request's subject
+    NATS_ERR_ON_CLIENT_TASK            // A blocking call from a callback, which would deadlock
 } nats_error_code_t;
 
 /**

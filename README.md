@@ -35,7 +35,8 @@ address. Nothing in this fork has yet been verified by hand on a board.
 | Flush (PING/PONG round trip) | Tested | every test that subscribes |
 | Request/reply | Tested | `TestPubSubRequest` |
 | No responders (status 503) | Tested | `TestNoResponders` |
-| Request timeout | Unverified | |
+| Blocking request: reply, timeout, no responders; refused from a callback | Tested | `TestBlockingRequest` |
+| Request timeout (async, `request_with_timeout`) | Unverified | |
 | Own inbox prefix (`set_inbox_prefix`), so a device can be allowed only its own replies | Tested | `TestInboxPrefix` |
 | Receiving headers (HMSG) | Tested, status line only; `NATSHeaders::get` unit tested | `TestNoResponders`, `tests/host/test_headers.cpp` |
 | Publishing headers (HPUB) with `NATSHeaders` | Tested | `TestPublishHeaders` |
@@ -189,7 +190,8 @@ class NATS {
 	int subscribe(const char* subject, sub_cb cb, const char* queue = NULL, const int max_wanted = 0);
 	void unsubscribe(const int sid);
 
-	int request(const char* subject, const char* msg, sub_cb cb, const int max_wanted = 1);
+	nats_error_code_t request(const char* subject, const char* msg, NATSReply* reply, unsigned long timeout_ms = 5000); // blocks
+	int request_with_timeout(const char* subject, const char* msg, sub_cb cb, unsigned long timeout_ms, timeout_cb on_timeout = nullptr); // async
 
 }
 ```
@@ -402,9 +404,24 @@ nats.subscribe("orders", [](NATS::msg e) {
 A block holds at most `NATS_HEADERS_MAX` bytes (512); define it before the
 include to change that.
 
-### Request with Timeout
+### Request/Reply
 
-Prevent hanging requests by specifying a timeout:
+`request()` blocks the calling task until the reply, a timeout or no
+responders:
+
+```c
+NATSReply reply;
+switch (nats.request("service.ping", "PING", &reply, 5000)) {
+    case NATS_ERR_NONE:          ESP_LOGI(TAG, "reply: %s", reply.data.c_str()); break;
+    case NATS_ERR_TIMEOUT:       ESP_LOGW(TAG, "no reply in time"); break;
+    case NATS_ERR_NO_RESPONDERS: ESP_LOGW(TAG, "nobody is listening"); break;
+    default:                     ESP_LOGE(TAG, "not sent: %s", nats.last_error_string()); break;
+}
+```
+
+It must not be called from a callback: callbacks run on the client task,
+which is the one that would deliver the reply, so there it returns
+`NATS_ERR_ON_CLIENT_TASK` at once. In a callback, use the asynchronous form:
 
 ```c
 nats.request_with_timeout(
@@ -780,6 +797,7 @@ Common configuration options can be customized by defining them before including
 ## Version History
 
 ### 2.0.0 (in progress)
+- **`request()` blocks** and returns the reply, `NATS_ERR_TIMEOUT` or `NATS_ERR_NO_RESPONDERS`. The old asynchronous `request()`, which had no timeout, is gone: use `request_with_timeout()`.
 - **The client runs its own task.** `process()` and `connect_async()` are gone: `connect()` starts the task, and `connect(0)` returns without waiting. Callbacks run on that task.
 - **The client copies every string it keeps** (hostnames, credentials, certificates), so the caller can free its own after the call.
 - **`NATSHeaders`** builds and reads header blocks; nothing searches raw header text.

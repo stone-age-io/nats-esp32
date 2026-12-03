@@ -12,7 +12,11 @@
 //   sub <subject>                       -> @ok <sid>
 //   pub <subject> <b64 data>
 //   hpub <subject> <header name> <b64 header value> <b64 data>
-//   request <subject> <b64 data> <timeout ms>
+//   request <subject> <b64 data> <timeout ms>   (async: @ok, then an event)
+//   brequest <subject> <b64 data> <timeout ms>  (blocking, from this task)
+//                                       -> @ok <b64 data>  or  @err <error name>
+//   subreq <subject> <request subject>  on each message, a blocking request from
+//                                       the callback -> @event subreq <error name>
 //   flush                               (PING/PONG with the server)
 //   stat                                -> @ok heap_free=<n> sockets=<n>
 //
@@ -282,6 +286,39 @@ static void cmd_request(char* args) {
     else out("@ok");
 }
 
+static void cmd_brequest(char* args) {
+    char* subject = strtok(args, " ");
+    char* data64 = strtok(NULL, " ");
+    char* timeout = strtok(NULL, " ");
+    if (nats == NULL || subject == NULL || data64 == NULL || timeout == NULL) { out("@err usage"); return; }
+    char* data = unb64(data64);
+    if (data == NULL) { out("@err base64"); return; }
+    NATSReply reply;
+    nats_error_code_t err = nats->request(subject, data, &reply, strtoul(timeout, NULL, 10));
+    free(data);
+    if (err != NATS_ERR_NONE) {
+        out("@err %s", nats->error_string(err));
+        return;
+    }
+    char* r64 = b64(reply.data.data(), reply.data.size());
+    out("@ok %s", r64);
+    free(r64);
+}
+
+static char subreq_subject[128];
+static void cmd_subreq(char* args) {
+    char* subject = strtok(args, " ");
+    char* target = strtok(NULL, " ");
+    if (nats == NULL || subject == NULL || target == NULL) { out("@err usage"); return; }
+    snprintf(subreq_subject, sizeof(subreq_subject), "%s", target);
+    int sid = nats->subscribe(subject, [](nats_msg_t) {
+        nats_error_code_t err = nats->request(subreq_subject, "x", NULL, 1000);
+        out("@event subreq %s", nats->error_string(err));
+    });
+    if (sid < 0) out("@err subscribe");
+    else out("@ok %d", sid);
+}
+
 static void handle(char* line) {
     char* sp = strchr(line, ' ');
     char* args = sp ? sp + 1 : line + strlen(line);
@@ -301,6 +338,8 @@ static void handle(char* line) {
     else if (strcmp(line, "pub") == 0) cmd_pub(args);
     else if (strcmp(line, "hpub") == 0) cmd_hpub(args);
     else if (strcmp(line, "request") == 0) cmd_request(args);
+    else if (strcmp(line, "brequest") == 0) cmd_brequest(args);
+    else if (strcmp(line, "subreq") == 0) cmd_subreq(args);
     else if (strcmp(line, "stat") == 0) {
         out("@ok heap_free=%u sockets=%d", (unsigned)esp_get_free_heap_size(), open_sockets());
     }

@@ -227,11 +227,6 @@ static void test_member_callback() {
     }
 }
 
-static volatile bool request_replied = false;
-static void test_request_callback(NATS::msg msg) {
-    ESP_LOGI(TAG, "Request response: %.*s", msg.size, msg.data);
-    request_replied = true;
-}
 
 static void test_request_reply() {
     TEST_START("Request/Reply");
@@ -243,17 +238,12 @@ static void test_request_reply() {
     });
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    // Send request
-    request_replied = false;
-    nats->request("test.echo", "ping", test_request_callback);
+    // A blocking request: this task waits; the client task delivers the reply.
+    NATSReply reply;
+    nats_error_code_t err = nats->request("test.echo", "ping", &reply, 5000);
+    if (err == NATS_ERR_NONE) ESP_LOGI(TAG, "Request response: %s", reply.data.c_str());
 
-    // Wait for response
-    for (int i = 0; i < 50; i++) {
-        if (request_replied) break;
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-
-    if (request_replied) {
+    if (err == NATS_ERR_NONE && reply.data == "ping") {
         TEST_PASS("Request/Reply");
     } else {
         TEST_FAIL("Request/Reply - no response");
@@ -506,7 +496,6 @@ static void test_reconnection() {
 
 static NATS* ws_nats = NULL;
 static volatile bool ws_pubsub_received = false;
-static volatile bool ws_request_replied = false;
 static volatile bool ws_jetstream_ack = false;
 
 static void ws_pubsub_callback(NATS::msg msg) {
@@ -545,19 +534,9 @@ static void test_websocket_request_reply() {
     });
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    // Send request
-    ws_request_replied = false;
-    ws_nats->request("ws.test.echo", "WS ping", [](NATS::msg msg) {
-        ESP_LOGI(TAG, "[WS] Request response: %.*s", msg.size, msg.data);
-        ws_request_replied = true;
-    });
-
-    for (int i = 0; i < 50; i++) {
-        if (ws_request_replied) break;
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-
-    if (ws_request_replied) {
+    NATSReply reply;
+    if (ws_nats->request("ws.test.echo", "WS ping", &reply, 5000) == NATS_ERR_NONE) {
+        ESP_LOGI(TAG, "[WS] Request response: %s", reply.data.c_str());
         TEST_PASS("WebSocket Request/Reply");
     } else {
         TEST_FAIL("WebSocket Request/Reply - no response");
