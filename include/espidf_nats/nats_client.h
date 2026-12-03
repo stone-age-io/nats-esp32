@@ -50,8 +50,8 @@ namespace {
     constexpr const char* tag = NATSUtil::log_tag;
 }
 
-typedef void (*event_cb)();
-typedef void (*connect_cb)(bool success);
+typedef std::function<void()> event_cb;
+typedef std::function<void(bool success)> connect_cb;
 
 class NATS {
 
@@ -181,7 +181,7 @@ class NATS {
             reconnect_attempts(0),
             last_reconnect_attempt(0),
             connect_state(DISCONNECTED),
-            async_connect_cb(NULL),
+            async_connect_cb(nullptr),
             log_tick_count(0),
             last_error_code(NATS_ERR_NONE),
             connected(false),
@@ -190,9 +190,9 @@ class NATS {
             exponential_backoff_enabled(true),
             message_buffering_enabled(true),
             max_pending_messages(NATS_MAX_PENDING_MESSAGES),
-            on_connect(NULL),
-            on_disconnect(NULL),
-            on_error(NULL) {
+            on_connect(nullptr),
+            on_disconnect(nullptr),
+            on_error(nullptr) {
                 // Validate port range (Issue #18)
                 if (port < 1 || port > 65535) {
                     ESP_LOGE(tag, "Invalid port number: %d (must be 1-65535)", port);
@@ -286,7 +286,7 @@ class NATS {
             reconnect_attempts(0),
             last_reconnect_attempt(0),
             connect_state(DISCONNECTED),
-            async_connect_cb(NULL),
+            async_connect_cb(nullptr),
             log_tick_count(0),
             last_error_code(NATS_ERR_NONE),
             connected(false),
@@ -295,9 +295,9 @@ class NATS {
             exponential_backoff_enabled(true),
             message_buffering_enabled(true),
             max_pending_messages(NATS_MAX_PENDING_MESSAGES),
-            on_connect(NULL),
-            on_disconnect(NULL),
-            on_error(NULL) {
+            on_connect(nullptr),
+            on_disconnect(nullptr),
+            on_error(nullptr) {
                 // Validate server configuration
                 if (server_list != NULL && server_count > 0) {
                     for (size_t i = 0; i < server_count; i++) {
@@ -1649,7 +1649,7 @@ class NATS {
                     awaiting_connect_pong = false;
                     connected = true;
                     restore_subscriptions();
-                    if (on_connect != NULL) on_connect();
+                    if (on_connect) on_connect();
                     send_pending_messages();
                 } else {
                     if (state_mutex != NULL) xSemaphoreTakeRecursive(state_mutex, portMAX_DELAY);
@@ -1975,8 +1975,8 @@ class NATS {
          */
         int sub_internal(const char* subject, sub_cb cb, const char* queue = NULL,
                          int max_wanted = 0, unsigned long timeout_ms = 0,
-                         timeout_cb on_timeout = NULL, bool send_sub = true) {
-            if (subject == NULL || cb == NULL) {
+                         timeout_cb on_timeout = nullptr, bool send_sub = true) {
+            if (subject == NULL || !cb) {
                 last_error_code = NATS_ERR_INVALID_ARG;
                 return -1;
             }
@@ -2174,7 +2174,7 @@ class NATS {
             } else {
                 last_error_code = NATS_ERR_PROTOCOL_ERROR;
             }
-            if (on_error != NULL) on_error();
+            if (on_error) on_error();
             if (fatal) disconnect();
         }
 
@@ -2674,7 +2674,7 @@ class NATS {
             schedule_reconnect();
             connected = false;
             connect_state = DISCONNECTED;
-            async_connect_cb = NULL;
+            async_connect_cb = nullptr;
 
             // Set a generic error code if nothing else is flagged
             if (last_error_code == NATS_ERR_NONE) {
@@ -2685,7 +2685,7 @@ class NATS {
             if (transport != NULL) {
                 transport->disconnect();
                 // Don't clean up legacy resources when using transport
-                if (was_connected && on_disconnect != NULL) on_disconnect();
+                if (was_connected && on_disconnect) on_disconnect();
                 return;
             }
 
@@ -2704,7 +2704,7 @@ class NATS {
             // Subscriptions are preserved so they can be restored on reconnect.
             // Use shutdown() or the destructor to fully clean up subscriptions.
 
-            if (was_connected && on_disconnect != NULL) on_disconnect();
+            if (was_connected && on_disconnect) on_disconnect();
         }
 
         // Fully close the connection and clean up all subscriptions
@@ -2975,7 +2975,7 @@ class NATS {
             return sid;
         }
 
-        int request_with_timeout(const char* subject, const char* msg, sub_cb cb, unsigned long timeout_ms, timeout_cb on_timeout = NULL, const int max_wanted = 1) {
+        int request_with_timeout(const char* subject, const char* msg, sub_cb cb, unsigned long timeout_ms, timeout_cb on_timeout = nullptr, const int max_wanted = 1) {
             if (subject == NULL || subject[0] == 0) return -1;
             if (!connected) return -1;
             char* inbox = generate_inbox_subject();
@@ -3000,7 +3000,7 @@ class NATS {
         // NOTE: JetStream publish works by publishing directly to the subject (NOT an API endpoint)
         // with a reply-to inbox. JetStream sends an ACK when the message is stored.
         int jetstream_publish(const char* subject, const char* msg, sub_cb ack_cb,
-                             timeout_cb on_timeout = NULL, unsigned long timeout_ms = 5000,
+                             timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000,
                              const char* msg_id = NULL) {
             if (subject == NULL || subject[0] == 0) return -1;
             if (!connected) return -1;
@@ -3058,7 +3058,7 @@ class NATS {
         // Fetch messages with advanced options
         int jetstream_fetch(const char* stream_name, const char* consumer_name,
                            const jetstream_fetch_request_t* fetch_config,
-                           sub_cb message_cb, timeout_cb on_timeout = NULL,
+                           sub_cb message_cb, timeout_cb on_timeout = nullptr,
                            unsigned long timeout_ms = 5000) {
             if (stream_name == NULL || consumer_name == NULL || fetch_config == NULL) return -1;
             if (fetch_config->batch <= 0) return -1;
@@ -3094,7 +3094,7 @@ class NATS {
 
         // Get value for a key from KV bucket
         int kv_get(const char* bucket, const char* key, sub_cb response_cb,
-                  timeout_cb on_timeout = NULL, unsigned long timeout_ms = 5000) {
+                  timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
             if (bucket == NULL || key == NULL) return -1;
             if (!connected) return -1;
 
@@ -3126,7 +3126,7 @@ class NATS {
 
         // Put a key-value pair into KV bucket
         int kv_put(const char* bucket, const char* key, const char* value,
-                  sub_cb ack_cb, timeout_cb on_timeout = NULL, unsigned long timeout_ms = 5000) {
+                  sub_cb ack_cb, timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
             if (bucket == NULL || key == NULL) return -1;
             if (!connected) return -1;
 
@@ -3139,7 +3139,7 @@ class NATS {
 
         // Delete a key from KV bucket (soft delete with tombstone)
         int kv_delete(const char* bucket, const char* key, sub_cb ack_cb,
-                     timeout_cb on_timeout = NULL, unsigned long timeout_ms = 5000) {
+                     timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
             if (bucket == NULL || key == NULL) return -1;
             if (!connected) return -1;
 
@@ -3301,6 +3301,24 @@ class NATS {
             draining = false;
         }
 
+        // Calls the timeout callback of each request that has waited too long,
+        // then drops its subscription. The callback is copied out under the
+        // mutex and called without it, because it may itself use the client.
+        void process_request_timeouts() {
+            for (size_t i = 0; i < subs.size(); i++) {
+                timeout_cb cb;
+                xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+                Sub* sub = (i < subs.size()) ? subs[i] : NULL;
+                bool timed_out = (sub != NULL && !sub->is_marked_for_deletion() && sub->timed_out());
+                if (timed_out) cb = sub->on_timeout;
+                xSemaphoreGiveRecursive(mutex);
+
+                if (!timed_out) continue;
+                if (cb) cb();
+                unsubscribe(i);
+            }
+        }
+
         void process() {
             if (log_tick_count++ % 1000 == 0) {
                 //ESP_LOGI(tag, "(tick %d) Outstanding pings: %d, Reconnect attempts: %d", log_tick_count, outstanding_pings, reconnect_attempts);
@@ -3308,7 +3326,7 @@ class NATS {
 
             // Handle async connect
             bool has_connection = (transport != NULL && transport->is_connected()) || sockfd >= 0;
-            if (connect_state == CONNECTING && async_connect_cb != NULL && !has_connection) {
+            if (connect_state == CONNECTING && async_connect_cb && !has_connection) {
                 bool success = connect();
                 if (success) {
                     connect_state = CONNECTED;
@@ -3316,7 +3334,7 @@ class NATS {
                     connect_state = DISCONNECTED;
                 }
                 async_connect_cb(success);
-                async_connect_cb = NULL;
+                async_connect_cb = nullptr;
                 return;
             }
 
@@ -3329,34 +3347,7 @@ class NATS {
                     if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
                 }
 
-                // Check for request timeouts
-                NATSUtil::Array<int> timed_out_sids;
-                NATSUtil::Array<timeout_cb> timeout_callbacks;
-
-                xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                for (size_t i = 0; i < subs.size(); i++) {
-                    if (subs[i] != NULL && subs[i]->timed_out()) {
-                        timed_out_sids.push_back(i);
-                        timeout_callbacks.push_back(subs[i]->on_timeout);
-                    }
-                }
-                xSemaphoreGiveRecursive(mutex);
-
-                for (size_t i = 0; i < timed_out_sids.size(); i++) {
-                    // Re-check under mutex: response may have arrived since we collected timeouts
-                    xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                    Sub* sub = (timed_out_sids[i] >= 0 && (size_t)timed_out_sids[i] < subs.size()) ? subs[timed_out_sids[i]] : NULL;
-                    bool still_timed_out = (sub != NULL && !sub->is_marked_for_deletion() && sub->timed_out());
-                    xSemaphoreGiveRecursive(mutex);
-
-                    if (still_timed_out) {
-                        if (timeout_callbacks[i] != NULL) {
-                            timeout_callbacks[i]();
-                        }
-                        unsubscribe(timed_out_sids[i]);
-                    }
-                }
-
+                process_request_timeouts();
                 if (ping_timer.process())
                     ping();
                 return;
@@ -3370,36 +3361,7 @@ class NATS {
                     if (recv_mutex != NULL) xSemaphoreGiveRecursive(recv_mutex);
                 }
 
-                // Check for request timeouts
-                // Collect timed out subscriptions first to avoid race conditions
-                NATSUtil::Array<int> timed_out_sids;
-                NATSUtil::Array<timeout_cb> timeout_callbacks;
-
-                xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                for (size_t i = 0; i < subs.size(); i++) {
-                    if (subs[i] != NULL && subs[i]->timed_out()) {
-                        timed_out_sids.push_back(i);
-                        timeout_callbacks.push_back(subs[i]->on_timeout);
-                    }
-                }
-                xSemaphoreGiveRecursive(mutex);
-
-                // Now process timeouts without holding the mutex
-                for (size_t i = 0; i < timed_out_sids.size(); i++) {
-                    // Re-check under mutex: response may have arrived since we collected timeouts
-                    xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                    Sub* sub = (timed_out_sids[i] >= 0 && (size_t)timed_out_sids[i] < subs.size()) ? subs[timed_out_sids[i]] : NULL;
-                    bool still_timed_out = (sub != NULL && !sub->is_marked_for_deletion() && sub->timed_out());
-                    xSemaphoreGiveRecursive(mutex);
-
-                    if (still_timed_out) {
-                        if (timeout_callbacks[i] != NULL) {
-                            timeout_callbacks[i]();
-                        }
-                        unsubscribe(timed_out_sids[i]);
-                    }
-                }
-
+                process_request_timeouts();
                 if (ping_timer.process())
                     ping();
             } else if (!connected || (transport != NULL && !transport->is_connected())) {

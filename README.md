@@ -58,6 +58,7 @@ address. Nothing in this fork has yet been verified by hand on a board.
 | Offline message buffering, replayed on reconnect | Unverified | |
 | Drain | Unverified | |
 | Connection metrics, `last_error()` | Unverified | |
+| Callbacks as `std::function` (lambdas that capture, member functions) | Tested, free functions; member function builds | every scenario; `example/` |
 | Builds on ESP-IDF 5.5 and 6.0 for ESP32, ESP32-S3, ESP32-C6 | Tested | the `build` CI job |
 
 JetStream and Key-Value work on streams, consumers and buckets that already
@@ -740,6 +741,7 @@ Common configuration options can be customized by defining them before including
 ## Version History
 
 ### 2.0.0 (in progress)
+- **Callbacks are `std::function`.** A handler can capture state or `this`. A message's pointers are valid only until the callback returns.
 - **Removed the admin APIs.** Creating, changing and deleting streams, consumers and KV buckets, the Object Store, Direct Get, consumer pause, ordered consumers, account info and `jetstream_pull` (use `jetstream_fetch`) are gone. Devices publish, fetch and use existing buckets; an admin sets the rest up.
 - `kv_watch` takes no options: the old options parameter was ignored.
 - Reconnect delays have full jitter.

@@ -179,6 +179,56 @@ static void test_basic_pubsub() {
     }
 }
 
+// A handler that belongs to an object: callbacks are std::function, so a
+// member function can be bound with a lambda that captures this.
+class Counter {
+public:
+    explicit Counter(NATS* client) : client(client) {}
+
+    void start() {
+        sid = client->subscribe("test.member", [this](NATS::msg m) { on_message(m); });
+    }
+
+    // The subscription must not outlive the object its handler points into.
+    ~Counter() {
+        if (sid >= 0) client->unsubscribe(sid);
+    }
+
+    int count() const { return received; }
+
+private:
+    void on_message(NATS::msg m) {
+        received++;
+        ESP_LOGI(TAG, "Counter got #%d: %.*s", received, m.size, m.data);
+    }
+
+    NATS* client;
+    int sid = -1;
+    int received = 0;
+};
+
+static void test_member_callback() {
+    TEST_START("Member Function Callback");
+
+    Counter counter(nats);
+    counter.start();
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    nats->publish("test.member", "one");
+    nats->publish("test.member", "two");
+
+    for (int i = 0; i < 50 && counter.count() < 2; i++) {
+        nats->process();
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+
+    if (counter.count() == 2) {
+        TEST_PASS("Member Function Callback");
+    } else {
+        TEST_FAIL("Member Function Callback");
+    }
+}
+
 static volatile bool request_replied = false;
 static void test_request_callback(NATS::msg msg) {
     ESP_LOGI(TAG, "Request response: %.*s", msg.size, msg.data);
@@ -709,6 +759,9 @@ static void nats_test_task(void* arg)
     #if RUN_BASIC_TESTS
     ESP_LOGI(TAG, "========== BASIC FEATURES ==========");
     test_basic_pubsub();
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    test_member_callback();
     vTaskDelay(pdMS_TO_TICKS(500));
 
     test_request_reply();

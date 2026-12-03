@@ -2,10 +2,13 @@
 #define ESPIDF_NATS_SUBSCRIPTION_H
 
 #include "util.h"
+#include <functional>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-// Forward declaration for message structure
+// A received message. Every pointer in it points into the client's receive
+// buffer, which is freed as soon as the callback returns: copy what you need
+// to keep.
 struct nats_msg_t {
     const char* subject;
     const int sid;
@@ -21,8 +24,11 @@ struct nats_msg_t {
 };
 
 // Callback types
-typedef void (*sub_cb)(nats_msg_t e);
-typedef void (*timeout_cb)();
+// Callbacks are std::function, so a handler can be a lambda that captures
+// state or `this`, or std::bind of a member function. They run on the task
+// that calls process().
+typedef std::function<void(nats_msg_t)> sub_cb;
+typedef std::function<void()> timeout_cb;
 
 /**
  * Subscription management class
@@ -55,7 +61,7 @@ class Sub {
          * @param subj Subject to subscribe to (will be copied)
          * @param q Queue group (will be copied, can be NULL)
          */
-        Sub(sub_cb cb, int max_wanted = 0, unsigned long timeout_ms = 0, timeout_cb on_timeout = NULL,
+        Sub(sub_cb cb, int max_wanted = 0, unsigned long timeout_ms = 0, timeout_cb on_timeout = nullptr,
             const char* subj = NULL, const char* q = NULL) :
             cb(cb), received(0), max_wanted(max_wanted),
             timeout_ms(timeout_ms), request_time(NATSUtil::millis()), on_timeout(on_timeout),
