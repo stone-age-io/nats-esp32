@@ -17,10 +17,11 @@ endif()
 
 # cJSON: ESP-IDF <6.0 ships it as a built-in component named `json`; v6.0+
 # moved it to the component registry as `espressif/cjson`.
-if("json" IN_LIST build_components)
+# Choose by version, not by BUILD_COMPONENTS: requirements are resolved
+# before that list is complete, so an IN_LIST check never adds `json`.
+# On v6.0+ the manifest public espressif/cjson dependency adds it.
+if(IDF_VERSION_MAJOR LESS 6)
     set(CJSON_REQUIRES json)
-elseif("espressif__cjson" IN_LIST build_components)
-    set(CJSON_REQUIRES espressif__cjson)
 else()
     set(CJSON_REQUIRES "")
 endif()
