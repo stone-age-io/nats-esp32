@@ -15,8 +15,18 @@ on the bench.
 
 ## Setup
 
-1. Start the servers and create the stream and bucket the example uses:
-   `cd example && make nats-up`, then the `nats` commands in `example/README.md`.
+1. Start the servers: `cd example && make nats-up`. The TLS server (port 4224)
+   has its own JetStream store, so create the stream, consumer and bucket the
+   example uses there. Every `nats` command below runs from `example/` with
+   these set:
+   ```bash
+   export NATS_URL=tls://localhost:4224 NATS_CA=docker/certs/ca-cert.pem
+   nats stream add TEST_STREAM --subjects "test.js.>" --storage memory --defaults
+   nats consumer add TEST_STREAM test_consumer --pull --ack explicit --defaults
+   nats kv add test_config --storage memory
+   ```
+   The server certificate must name the host's LAN address
+   (`docker/scripts/generate-certs.sh`, `[alt_names]`).
 2. In `example/main/main.cpp`, set the Wi-Fi credentials, `NATS_SERVER` to the
    host's LAN address, `NATS_USE_TLS 1`, and paste the CA certificate.
 3. Build, flash and monitor: `make flash-monitor`.
