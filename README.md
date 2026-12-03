@@ -8,43 +8,69 @@ An ESP-IDF and FreeRTOS C++ client for [NATS](https://nats.io).
 > three: the history is kept in full. It is maintained by [Stone Age](https://github.com/stone-age-io)
 > and stays a general-purpose NATS client.
 >
-> **2.0 is in progress** and changes the API. Until it is released, the rest of this README
-> describes v1.4.0 as forked, including features 2.0 removes.
+> **2.0 is in progress** and changes the API. Until it is released, expect breaking changes.
+> The feature table below says which features are tested and which are not.
 
 ## Features
 
-- ESP-IDF component with header-only C++ implementation
-- Compatible with Ethernet and WiFi-capable ESP32s
-- Familiar C++ object-oriented API, similar usage to the official NATS client
-  APIs
-- Automatically attempts to reconnect to NATS server if the connection is dropped
-- **Transport abstraction layer** - Supports TCP, TLS, and WebSocket transports
-- **WebSocket support (ws:// and wss://)** - Connect through firewalls and load balancers using ESP-IDF's esp_websocket_client
-- **TLS/SSL support** with server certificate validation and mutual TLS (mTLS)
-- **DNS resolution** - Connect using hostnames, not just IP addresses
-- **Multiple server URLs with automatic failover** - High availability support (TCP and WebSocket)
-- **NATS 2.0 Headers** - Publish and receive messages with headers (HPUB/HMSG)
-- **Request timeouts** - Prevent hanging requests with configurable timeouts
-- **Async/non-blocking API** - connect_async() for better FreeRTOS integration
-- **JetStream** - Publish with ACK and deduplication; fetch, ack, nak and delayed ack on a pull consumer
-- **Key-Value Store** - Get, put, delete and watch on an existing bucket
+A header-only C++ ESP-IDF component, for any ESP32 with Wi-Fi or Ethernet.
 
-Streams, consumers and buckets are created by an admin (for example with the `nats` CLI), not by devices: the client has no API for creating, changing or deleting them.
+Each feature is one of:
 
-- **Connection metrics** - Track messages/bytes sent/received, reconnections, and uptime
-- **Error handling** - Detailed error codes with last_error() for diagnostics
-- **Message buffering** - Automatic offline message queuing and replay on reconnect
-- **Exponential backoff with jitter** - Reconnect delays are random, up to a cap that doubles from 1s to 30s
-- **Flush and drain** - Graceful shutdown with pending message delivery guarantees
+- **Tested**: an integration test runs the client on an emulated ESP32 (QEMU)
+  against a real `nats-server`, on every push. See `tests/qemu/`.
+- **Unit tested**: host tests cover the logic, not the network. See `tests/host/`.
+- **Unverified**: in the code and documented below, but nothing here checks it
+  works. Treat it as untested until someone does.
+
+The QEMU tests run on ESP-IDF 5.5 (mbedTLS 3.x), target ESP32, dialling an IP
+address. Nothing in this fork has yet been verified by hand on a board.
+
+| Feature | Status | Checked by |
+|---|---|---|
+| Connect over TCP, user and password | Tested | `TestPubSubRequest`, `TestBadPasswordRefused` |
+| Connected only once the server accepts CONNECT | Tested | `TestMTLS`, `TestBadPasswordRefused` |
+| Publish and subscribe | Tested | `TestPubSubRequest` |
+| Flush (PING/PONG round trip) | Tested | every test that subscribes |
+| Request/reply | Tested | `TestPubSubRequest` |
+| No responders (status 503) | Tested | `TestNoResponders` |
+| Request timeout | Unverified | |
+| Receiving headers (HMSG) | Tested, status line only | `TestNoResponders` |
+| Publishing headers (HPUB) | Unverified | |
+| Permissions violation reported, connection kept | Tested | `TestDeniedSubscription` |
+| TLS (STARTTLS) verified against a CA | Tested, TLS 1.3 | `TestTLS`, `TestTLSMessagesSentTogether` |
+| Mutual TLS | Tested | `TestMTLS` |
+| Refusing an untrusted server, by CA or certificate bundle | Tested | `TestUntrustedServerRefused` |
+| Certificate bundle accepting a public CA | Unverified | |
+| TLS 1.2; TLS on mbedTLS 4.x (ESP-IDF 6.0) | Unverified | upstream reports ESP32-C6 on ESP-IDF 6.0, TLS 1.2 and 1.3 |
+| No socket left open after a refused connect | Tested | `TestUntrustedServerRefused`, `TestBadPasswordRefused` |
+| Reconnect after a dropped connection, subscriptions restored | Unverified | |
+| Reconnect backoff with full jitter | Unit tested | `test_backoff_*` |
+| Multiple servers with failover | Unverified | |
+| DNS hostnames | Unverified | |
+| `connect_async()` | Unverified | |
+| Token, NKey and JWT authentication | Unverified | |
+| WebSocket (`ws://`, `wss://`) | Unverified, builds only | |
+| JetStream publish with ack, deduplication | Unverified; ack parser unit tested | `test_pub_ack_*` |
+| JetStream fetch, ack, nak, delayed ack | Unverified | |
+| Key-Value get, put, delete, watch | Unverified | |
+| Offline message buffering, replayed on reconnect | Unverified | |
+| Drain | Unverified | |
+| Connection metrics, `last_error()` | Unverified | |
+| Builds on ESP-IDF 5.5 and 6.0 for ESP32, ESP32-S3, ESP32-C6 | Tested | the `build` CI job |
+
+JetStream and Key-Value work on streams, consumers and buckets that already
+exist: an admin creates them (for example with the `nats` CLI), not the device.
+The client has no API for creating, changing or deleting them.
 
 ## Compatibility
 
 | Platform | Versions supported |
 |----------|--------------------|
-| ESP-IDF  | 4.4 – 6.0 |
+| ESP-IDF  | 5.5 and 6.0 (built in CI; older versions are not checked) |
 | mbedtls  | 3.x and 4.x (PSA Crypto) |
 | TLS      | 1.2 and 1.3 (including post-handshake `NewSessionTicket` under mbedtls 4.x) |
-| Targets  | ESP32, ESP32-S2/S3, ESP32-C3/C6, ESP32-H2, ESP32-P4 (any ESP-IDF-supported chip) |
+| Targets  | ESP32, ESP32-S3, ESP32-C6 built in CI; other ESP-IDF chips are expected to work but not checked |
 
 Notes:
 - ESP-IDF v6.0 ships mbedtls 4.0 with PSA Crypto. The library detects this via `MBEDTLS_VERSION_NUMBER` and compiles out the legacy entropy/ctr_drbg/`mbedtls_ssl_conf_rng` plumbing automatically — no consumer action needed.
