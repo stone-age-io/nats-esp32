@@ -78,6 +78,9 @@ func startServer(t *testing.T, mod func(*server.Options)) *testServer {
 	if mod != nil {
 		mod(opts)
 	}
+	if os.Getenv("NATS_LOG") != "" { // NoLog would win over ConfigureLogger
+		opts.NoLog, opts.Trace, opts.Debug = false, true, true
+	}
 	srv, err := server.NewServer(opts)
 	if err != nil {
 		t.Fatal(err)
