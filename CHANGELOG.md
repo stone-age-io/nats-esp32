@@ -1,0 +1,93 @@
+# Changelog
+
+## 2.0.0 (unreleased)
+
+The first release of this fork, from debsahu/espidf-nats v1.4.0. It changes
+the API and removes the admin APIs: read "Upgrading from 1.4" first. The
+README's feature table says which test checks each feature.
+
+### Upgrading from 1.4
+
+- **The client runs its own task.** `process()` is no longer public: call
+  `connect()` once, and the task reads, sends PINGs and reconnects by itself.
+  `connect(timeout_ms)` waits up to 15 s by default; `connect(0)` returns at once
+  and `on_connect` says when the client is up. `set_task_config()` sets the
+  stack, priority and core. `connect_async()` is gone.
+- **Callbacks run on the client's task.** Keep them short, and hand longer work
+  to another task. A message's pointers are valid only until the callback
+  returns.
+- **Callbacks are `std::function`**, so a lambda can capture state and a member
+  function can be bound. `connect_cb` is gone.
+- **`on_disconnect` and `on_error` take arguments.** `on_disconnect(reason,
+  text)` gets `NATS_DISCONNECT_NETWORK`, `_SERVER_ERROR`, `_AUTH`, `_STALE` or
+  `_CLOSED`. `on_error(code, text)` gets the server's text.
+- **`request()` blocks.** It returns the reply, `NATS_ERR_TIMEOUT` or
+  `NATS_ERR_NO_RESPONDERS`, and from a callback it returns
+  `NATS_ERR_ON_CLIENT_TASK`. For the old callback form, use
+  `request_with_timeout()`.
+- **The admin APIs are gone.** An admin creates streams, consumers and
+  buckets, for example with the `nats` CLI, not the device. Removed:
+  - stream create, delete and info;
+  - consumer create, delete, pause and resume, and ordered consumers;
+  - `jetstream_pull` and `jetstream_account_info`;
+  - `jetstream_direct_get` and `jetstream_direct_get_last`;
+  - `kv_create_bucket`, `kv_keys`, `kv_history` and `kv_purge`;
+  - the Object Store, all of it;
+  - `drain()`: call `flush()` then `disconnect()`.
+- **`kv_get` is a direct get.** It requests
+  `$JS.API.DIRECT.GET.KV_<bucket>.$KV.<bucket>.<key>`, so a role can allow one
+  device only its own keys. The bucket must allow direct gets, as `nats` and
+  nats.go create buckets by default. The reply is the value; a missing key is
+  status 404.
+- **TLS with no CA and no certificate bundle is refused**, unless
+  `skip_cert_verification` is set. In 1.4 it connected without checking the
+  server.
+- **The client copies the strings it keeps** (host names, user, password, TLS
+  PEMs), so the caller may free its own right after the constructor.
+
+### Added
+
+- **`.creds` files.** `set_creds()` takes the file the server issues (JWT and
+  NKey seed) and signs on the device, with no signing code of your own.
+  `set_auth()` takes a bare NKey seed the same way. Either one replaces the
+  credential after the server revokes or expires it.
+- **Services.** `NATSService` implements the NATS micro protocol: `$SRV` PING,
+  INFO and STATS; endpoints, groups and metadata; error replies.
+- **`set_inbox_prefix()`**, so each device can be allowed only its own replies.
+- **`set_jetstream_domain()`** for KV and JetStream on a leaf node or the hub.
+- **`NATSHeaders`** to build headers for publishing and read received ones.
+- **`set_ping_interval()`**: a dead link is noticed and reconnected.
+- **Full jitter on the reconnect backoff**, so a fleet does not reconnect in
+  lockstep.
+
+### Fixed
+
+- **mTLS.** The client certificate was never attached (upstream PR #26).
+- **A socket leaked on each failed TLS upgrade**, until every socket in the
+  firmware failed (upstream PR #28).
+- **A permissions violation no longer disconnects.** It went into a reconnect
+  loop; now it is reported and the connection stays up.
+- **No responders (503) is its own outcome.** It used to look like an empty
+  reply.
+- **The certificate bundle is used.** It was accepted, never attached, and the
+  server went unchecked.
+- **Data mbedTLS had already decrypted is read at once.** It used to wait for
+  the next packet.
+- **`connect()` succeeds only after the server accepts CONNECT.** A wrong
+  password used to look connected.
+- **`get_metrics().reconnections` counts.** It stayed at zero.
+- **`jetstream_ack_delay()` sends `-NAK`.** The server ignored `+NAK`.
+- **`wss://` checks the certificate against `server_name`.**
+- **A message with headers and a reply is received.** A KV delete marker
+  arrives this way, and was dropped.
+- **A request frees its subscription.** One request every 30 s used to use up
+  `NATS_MAX_SUBSCRIPTIONS` in about 8.5 hours.
+- **A message for a freed subscription is read and discarded.** Its payload
+  used to be parsed as protocol lines.
+- **ESP-IDF 5.x builds.** They failed on `cJSON.h`.
+
+### Compatibility
+
+ESP-IDF 5.5 and 6.0 (mbedTLS 3.x and 4.x), built for ESP32, ESP32-C3, ESP32-S3
+and ESP32-C6. The QEMU tests run every feature against a real `nats-server` on
+both ESP-IDF lines. Real boards are checked by `RELEASING.md`.

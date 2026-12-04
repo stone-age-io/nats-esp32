@@ -10,8 +10,8 @@ something worth catching.
 ## Boards
 
 Every board we have, on the newest ESP-IDF in CI (6.0). At least one board on
-the oldest (5.5). Today that means ESP32, ESP32-S3 and ESP32-C6, whichever are
-on the bench.
+the oldest (5.5). Today that means a XIAO ESP32-S3, ESP32-C3 and ESP32-C6. The
+plain ESP32 runs only in QEMU (CI).
 
 ## Setup
 
@@ -52,6 +52,18 @@ on the bench.
 
 Anything that fails blocks the release, or goes into the release notes as a
 known problem.
+
+## Tagging
+
+Once the checklist has passed:
+
+1. Set the version in both places: `version:` in `idf_component.yml` and
+   `NATS_CLIENT_VERSION` in `include/espidf_nats/config.h`.
+2. In `CHANGELOG.md`, replace "(unreleased)" with the date.
+3. Add the results rows below, and the boards to the README's "Checked by".
+4. Commit, wait for CI to pass, then tag `vX.Y.Z` and push the tag.
+5. Make a GitHub release from the tag, with that version's `CHANGELOG.md`
+   section as its notes.
 
 ## Results
 

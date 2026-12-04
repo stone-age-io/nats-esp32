@@ -9,6 +9,7 @@ An ESP-IDF and FreeRTOS C++ client for [NATS](https://nats.io).
 > and stays a general-purpose NATS client.
 >
 > **2.0 is in progress** and changes the API. Until it is released, expect breaking changes.
+> [CHANGELOG.md](CHANGELOG.md) lists them.
 > The feature table below says which features are tested and which are not.
 
 ## Features
@@ -85,7 +86,7 @@ one, it reaches whichever JetStream its current server belongs to.
 | ESP-IDF  | 5.5 and 6.0 (built in CI; older versions are not checked) |
 | mbedtls  | 3.x and 4.x (PSA Crypto) |
 | TLS      | 1.2 and 1.3 (including post-handshake `NewSessionTicket` under mbedtls 4.x) |
-| Targets  | ESP32, ESP32-S3, ESP32-C6 built in CI; other ESP-IDF chips are expected to work but not checked |
+| Targets  | ESP32, ESP32-C3, ESP32-S3, ESP32-C6 built in CI; other ESP-IDF chips are expected to work but not checked |
 
 Notes:
 - ESP-IDF v6.0 ships mbedtls 4.0 with PSA Crypto. The library detects this via `MBEDTLS_VERSION_NUMBER` and compiles out the legacy entropy/ctr_drbg/`mbedtls_ssl_conf_rng` plumbing automatically — no consumer action needed.
