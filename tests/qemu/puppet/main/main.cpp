@@ -204,6 +204,7 @@ static void cmd_connect(char* args) {
     nats_tls_config_t tls = {};
     bool use_tls = false;
     bool use_ws = false;
+    const char* uri_scheme = NULL;  // uri=ws or uri=wss: create_websocket_uri
     int alt_port = 0;
     unsigned long ping_ms = 0;
     const char* inbox = NULL;  // points into args, used before this returns
@@ -238,6 +239,7 @@ static void cmd_connect(char* args) {
         else if (strcmp(k, "creds") == 0) replace(&opt_creds, unb64(v));
         else if (strcmp(k, "seed") == 0) replace(&opt_seed, unb64(v));
         else if (strcmp(k, "ws") == 0) use_ws = true;
+        else if (strcmp(k, "uri") == 0) uri_scheme = v;
         else if (strcmp(k, "token") == 0) replace(&opt_token, unb64(v));
         else if (strcmp(k, "alt") == 0) alt_port = atoi(v);
         else if (strcmp(k, "dns") == 0) {
@@ -268,7 +270,11 @@ static void cmd_connect(char* args) {
         delete nats;
         nats = NULL;
     }
-    if (use_ws) {
+    if (uri_scheme != NULL) {
+        char uri[128];
+        snprintf(uri, sizeof(uri), "%s://%s:%s/nats", uri_scheme, opt_host, port);
+        nats = NATS::create_websocket_uri(uri, opt_user, opt_pass, use_tls ? &tls : NULL);
+    } else if (use_ws) {
         nats = NATS::create_websocket(opt_host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL, "/nats");
     } else if (alt_port != 0) {
         nats_server_t list[] = {

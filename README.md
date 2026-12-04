@@ -46,7 +46,7 @@ release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 | Permissions violation reported, connection kept | Tested | `TestDeniedSubscription` |
 | TLS (STARTTLS) verified against a CA | Tested, TLS 1.3 | `TestTLS`, `TestTLSMessagesSentTogether` |
 | Mutual TLS | Tested | `TestMTLS` |
-| Refusing an untrusted server, by CA or certificate bundle | Tested | `TestUntrustedServerRefused` |
+| Refusing an untrusted server, by CA or certificate bundle; TLS with neither refused at once, `wss://` included | Tested | `TestUntrustedServerRefused`, `TestWebSocketTLS` |
 | Certificate bundle accepting a public CA | Unverified; checked by hand before each release | `RELEASING.md` step 1 (`demo.nats.io`) |
 | TLS 1.2; TLS 1.3 on mbedTLS 3.x (ESP-IDF 5.5) and 4.x (ESP-IDF 6.0) | Tested | `TestTLS12`; every TLS scenario runs on both ESP-IDF lines |
 | No socket left open after a refused or cut connect | Tested | `TestUntrustedServerRefused`, `TestBadPasswordRefused`, `TestTLSHandshakeCut` |
@@ -339,8 +339,11 @@ NATS* nats = NATS::create_websocket("nats.example.com", 443, "user", "pass", &tl
 ### WebSocket from URI
 
 ```c
-// Auto-detects TLS from wss:// scheme
-NATS* nats = NATS::create_websocket_uri("wss://nats.example.com:443/nats", "user", "pass");
+// TLS from the wss:// scheme. It still needs a CA or the certificate bundle
+// to check the server with: without one, connect() refuses.
+nats_tls_config_t tls_config = {};
+tls_config.crt_bundle_attach = (void*)esp_crt_bundle_attach;
+NATS* nats = NATS::create_websocket_uri("wss://nats.example.com:443/nats", "user", "pass", &tls_config);
 ```
 
 ### Multiple WebSocket Servers with Failover

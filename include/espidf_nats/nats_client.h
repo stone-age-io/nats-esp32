@@ -736,8 +736,9 @@ class NATS {
             memset(&tls_config_local, 0, sizeof(nats_tls_config_t));
             const nats_tls_config_t* tls_to_use = tls_cfg;
             if (is_tls && tls_cfg == NULL) {
+                // Nothing to check the server with: connect() refuses it.
+                // Pass a CA or the certificate bundle in tls_cfg.
                 tls_config_local.enabled = true;
-                tls_config_local.skip_cert_verification = true;  // Default for easy setup
                 tls_to_use = &tls_config_local;
             } else if (is_tls && tls_cfg != NULL) {
                 tls_config_local = *tls_cfg;
@@ -2932,6 +2933,9 @@ class NATS {
                 last_error_code = NATS_ERR_INVALID_ARG;
                 return false;
             }
+            // The constructor only logs a bad TLS config: refuse it here, at
+            // once, rather than retry a connection that cannot be checked.
+            if (!validate_tls_config()) return false;
             if (!start_task()) return false;
             xEventGroupClearBits(task_events, EV_OPEN_DONE);
             open_ok = false;

@@ -747,6 +747,12 @@ func TestWebSocketTLS(t *testing.T) {
 	if r := d.do(wsConnectArgs(s, tlsOpts(other)...)); !strings.HasPrefix(r, "@err") {
 		t.Fatalf("connected to a server signed by another CA: %s", r)
 	}
+	// create_websocket_uri: wss:// with no CA or bundle is refused at once,
+	// not connected unchecked; with a CA it connects.
+	if r := d.do(wsConnectArgs(s, "uri=wss")); !strings.Contains(r, "Invalid configuration") {
+		t.Fatalf("wss:// with nothing to check the server with: %s", r)
+	}
+	d.must(wsConnectArgs(s, append(tlsOpts(p), "uri=wss")...))
 	d.must(wsConnectArgs(s, tlsOpts(p)...))
 	pubSubRequest(t, d, peer)
 }

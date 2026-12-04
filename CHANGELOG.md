@@ -40,8 +40,10 @@ README's feature table says which test checks each feature.
   nats.go create buckets by default. The reply is the value; a missing key is
   status 404.
 - **TLS with no CA and no certificate bundle is refused**, unless
-  `skip_cert_verification` is set. In 1.4 it connected without checking the
-  server.
+  `skip_cert_verification` is set: `connect()` returns false with
+  `NATS_ERR_INVALID_CONFIG`. In 1.4 it connected without checking the server,
+  and `create_websocket_uri("wss://...")` with no TLS config turned the check
+  off itself. Give it a CA or the bundle.
 - **The client copies the strings it keeps** (host names, user, password, TLS
   PEMs), so the caller may free its own right after the constructor.
 
