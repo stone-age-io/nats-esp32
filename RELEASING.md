@@ -38,6 +38,12 @@ plain ESP32 runs only in QEMU (CI).
    service, JetStream, Key-Value, reconnection, and TLS to `demo.nats.io`
    with the certificate bundle. The last needs the board to reach the
    internet; it is the only check of the bundle accepting a public CA.
+   It fails as it stands, on every board we have: the handshake outlasts the
+   server's `tls.timeout`, which demo.nats.io leaves at the 2-second default.
+   A `TLS upgrade successful` line is the bundle check passing; the failure
+   after it is the timeout, and the README's "The server's TLS timeout" says
+   why. Count step 1 as passed when that line is there and the other eleven
+   tests pass.
 2. **The device answers from outside.** From the host:
    - `nats request test.echo hi` gets `hi` back;
    - `nats micro ls` lists the `example` service;

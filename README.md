@@ -261,6 +261,43 @@ nats_tls_config_t tls_config = {
 
 Make sure your `sdkconfig` has `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y` (enabled by default).
 
+#### The server's TLS timeout
+
+A NATS server closes any connection whose TLS handshake outlasts `tls.timeout`,
+which defaults to **2 seconds** (500 ms for a leaf node). An ESP32 verifying a
+public chain takes longer than that, so a server left at the default refuses a
+device that is working correctly:
+
+```
+TLS upgrade successful (cipher: TLS1-3-AES-128-GCM-SHA256)
+Read error: -76
+```
+
+The client finishes its side of the handshake and only finds the socket gone
+when it reads, so the error names the read rather than the cause. Measured
+against `demo.nats.io` on ESP-IDF 6.0, through the certificate bundle:
+
+| Board | Clock | Public chain | A local server, one RSA-2048 certificate |
+|---|---|---|---|
+| ESP32-S3 | 160 MHz | 3255 ms | ~400 ms |
+| ESP32-S3 | 240 MHz | 2278 ms | 353 ms |
+| ESP32-C6 | 160 MHz | 2883 ms | 349 ms |
+
+Raise the server's budget, as NATS's own documentation advises for slow clients:
+
+```
+tls {
+    cert_file: "server-cert.pem"
+    key_file:  "server-key.pem"
+    timeout: 10
+}
+```
+
+Faster silicon does not substitute for it. The C6's hardware ECC gains about a
+tenth over the S3 at the same clock, and the S3 at 240 MHz is still over
+budget. Only a private CA with a short chain finishes inside the default, which
+is what the local column measures.
+
 ### Embedding Certificates
 
 To embed certificates in your ESP-IDF project, add them to your `CMakeLists.txt`:
