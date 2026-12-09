@@ -3,7 +3,7 @@
 
 // NATS client identification
 #define NATS_CLIENT_LANG "espidf"
-#define NATS_CLIENT_VERSION "1.4.0"
+#define NATS_CLIENT_VERSION "2.0.0"
 
 // TLS retry-able mbedtls return codes. Hardcoded to stable mbedtls error values
 // because this macro is sometimes expanded before <mbedtls/ssl.h> has populated

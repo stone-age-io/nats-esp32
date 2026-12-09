@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 (unreleased)
+## 2.0.0 (2026-12-08)
 
 The first release of this fork, from debsahu/espidf-nats v1.4.0. It changes
 the API and removes the admin APIs: read "Upgrading from 1.4" first. The

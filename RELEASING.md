@@ -78,3 +78,10 @@ and ESP-IDF version in its README row under "Checked by".
 
 | Release | Date | Board | ESP-IDF | By | 1 | 2 | 3 | 4: heap at 5 / 60 min | Notes |
 |---|---|---|---|---|---|---|---|---|---|
+| 2.0.0 | 2026-12-08 | XIAO ESP32-S3 | 6.0.3 | Brian | 11/12 | pass | — | — | The public-CA check fails on the server's handshake budget, not the bundle. `nats micro ls` missed this board; `nats micro stats` showed it serving. |
+| 2.0.0 | 2026-12-08 | ESP32-C6-DevKitC-1 | 6.0.3 | Brian | 11/12 | pass | pass | 279528 → 279532 | Step 3 by blocking the board at the access point. Step 4 as three outage cycles rather than an idle hour: heap flat across three TLS re-handshakes, minimum 222252 unmoved. |
+
+2.0.0 ran on ESP-IDF 6.0 only: 5.5 is not installed on the bench, so the
+"at least one board on the oldest" rule went unmet. CI builds and runs the
+protocol suite on both lines, so what is untested is 5.5 on real silicon with
+real Wi-Fi. No C3 was on the bench either.

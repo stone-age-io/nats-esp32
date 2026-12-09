@@ -26,7 +26,8 @@ Each feature is one of:
 
 The QEMU tests run on ESP-IDF 5.5 (mbedTLS 3.x) and 6.0 (mbedTLS 4.x), target
 ESP32, dialling an IP address. Wi-Fi, real boards and a long run are checked by hand before each
-release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
+release ([RELEASING.md](RELEASING.md)). 2.0.0 was checked on an ESP32-S3 and an
+ESP32-C6, ESP-IDF 6.0.
 
 | Feature | Status | Checked by |
 |---|---|---|
@@ -47,7 +48,7 @@ release ([RELEASING.md](RELEASING.md)); nothing in this fork has been yet.
 | TLS (STARTTLS) verified against a CA | Tested, TLS 1.3 | `TestTLS`, `TestTLSMessagesSentTogether` |
 | Mutual TLS | Tested | `TestMTLS` |
 | Refusing an untrusted server, by CA or certificate bundle; TLS with neither refused at once, `wss://` included | Tested | `TestUntrustedServerRefused`, `TestWebSocketTLS` |
-| Certificate bundle accepting a public CA | Unverified; checked by hand before each release | `RELEASING.md` step 1 (`demo.nats.io`) |
+| Certificate bundle accepting a public CA | Checked by hand: the handshake completes | ESP32-S3 and ESP32-C6 against `demo.nats.io`; the connection then dies on the server's budget, see "The server's TLS timeout" |
 | TLS 1.2; TLS 1.3 on mbedTLS 3.x (ESP-IDF 5.5) and 4.x (ESP-IDF 6.0) | Tested | `TestTLS12`; every TLS scenario runs on both ESP-IDF lines |
 | No socket left open after a refused or cut connect | Tested | `TestUntrustedServerRefused`, `TestBadPasswordRefused`, `TestTLSHandshakeCut` |
 | Disconnect reason: closed, authentication, network, stale | Tested | `TestDisconnectReasons`, `TestStaleConnection` |
