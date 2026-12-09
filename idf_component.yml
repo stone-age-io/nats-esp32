@@ -1,8 +1,11 @@
-version: 2.0.0
+version: 2.0.1
 description: NATS client for ESP-IDF (hard fork of debsahu/espidf-nats)
 license: MIT
 dependencies:
-  idf: ">=4.4"
+  # CI builds and runs the test suite on 5.5 and 6.0 only. Older lines are not
+  # checked, and 5.x below 5.5 was never built: do not widen this without a
+  # CI job to back it up.
+  idf: ">=5.5"
   # Public: ws_transport.h includes its header, so whoever includes ours needs
   # its include path.
   espressif/esp_websocket_client:

@@ -8,8 +8,8 @@ An ESP-IDF and FreeRTOS C++ client for [NATS](https://nats.io).
 > three: the history is kept in full. It is maintained by [Stone Age](https://github.com/stone-age-io)
 > and stays a general-purpose NATS client.
 >
-> **2.0 is in progress** and changes the API. Until it is released, expect breaking changes.
-> [CHANGELOG.md](CHANGELOG.md) lists them.
+> **2.0.0 changes the API** from 1.4 and removes the admin APIs.
+> [CHANGELOG.md](CHANGELOG.md) lists every change, and how to upgrade.
 > The feature table below says which features are tested and which are not.
 
 ## Features
@@ -899,7 +899,11 @@ Common configuration options can be customized by defining them before including
 
 ## Version History
 
-### 2.0.0 (in progress)
+### 2.0.1 (2026-12-09)
+- Documentation and packaging only; no behaviour change from 2.0.0.
+- The manifest now asks for ESP-IDF >= 5.5, the oldest line CI builds, instead of >= 4.4.
+
+### 2.0.0 (2026-12-08)
 - **NKey signing is built in.** A `.creds` file (`set_creds()`) or a seed is enough; `sign_fn` and `nkey_public` are gone. `set_auth()` and `set_creds()` are safe while the client reconnects.
 - **Services:** `NATSService` implements the micro protocol (ADR-32).
 - **`set_jetstream_domain()`** sends KV and JetStream API requests to `$JS.<domain>.API`.

@@ -52,7 +52,7 @@ Validates metrics tracking:
 
 ## Prerequisites
 
-1. **ESP-IDF**: Version 4.4 or later
+1. **ESP-IDF**: Version 5.5 or later (5.5 and 6.0 are built in CI)
    ```bash
    . $HOME/esp/esp-idf/export.sh
    ```
@@ -214,7 +214,7 @@ I (xxx) nats_test: ✅ Test 2 completed (no deadlock)
 
 ### Build Issues
 - Ensure ESP-IDF is properly installed and sourced
-- Check ESP-IDF version is 4.4 or later
+- Check ESP-IDF version is 5.5 or later
 - Verify component symlink is correct: `ls -la components/`
 
 ### Runtime Issues

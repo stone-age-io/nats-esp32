@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.1 (2026-12-09)
+
+Documentation and packaging only. Apart from the version string it reports in
+CONNECT, the client behaves exactly as 2.0.0 does. 2.0.0 was never published
+to the ESP-IDF Component Registry, so this is the first version the registry
+carries.
+
+### Fixed
+
+- **The manifest asked for ESP-IDF >= 4.4**, which the component has never been
+  built or tested on. It now asks for >= 5.5, the oldest line CI covers, so
+  the registry refuses an install that could not work.
+- **The README still announced 2.0 as unreleased**, and its version history
+  still said "in progress", after the tag was out.
+
 ## 2.0.0 (2026-12-08)
 
 The first release of this fork, from debsahu/espidf-nats v1.4.0. It changes
