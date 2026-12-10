@@ -350,9 +350,13 @@ namespace NATSUtil {
          * Write data to the buffer (producer)
          * Called from WebSocket event handler (different task context)
          *
+         * Writes as much as fits and never overwrites what has not been
+         * read: dropping bytes of a byte stream corrupts it. The caller
+         * waits for the reader to make room and writes the rest.
+         *
          * @param data Data to write
          * @param len Length of data in bytes
-         * @return Number of bytes written
+         * @return Number of bytes written, less than len when full
          */
         size_t write(const uint8_t* data, size_t len) {
             if (buffer == NULL || mutex == NULL || len == 0 || data == NULL) return 0;
@@ -362,14 +366,7 @@ namespace NATSUtil {
             size_t written = 0;
             while (written < len) {
                 size_t next_head = (head + 1) % capacity;
-
-                if (next_head == tail) {
-                    // Buffer full - drop oldest data (move tail forward)
-                    // This prevents blocking the WebSocket event handler
-                    tail = (tail + 1) % capacity;
-                    ESP_LOGW(TAG, "Buffer overflow, dropping oldest data");
-                }
-
+                if (next_head == tail) break;  // full
                 buffer[head] = data[written];
                 head = next_head;
                 written++;
@@ -378,7 +375,7 @@ namespace NATSUtil {
             xSemaphoreGive(mutex);
 
             // Signal that data is available
-            xSemaphoreGive(data_available);
+            if (written > 0) xSemaphoreGive(data_available);
 
             return written;
         }

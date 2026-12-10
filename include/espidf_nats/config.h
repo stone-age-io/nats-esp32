@@ -39,7 +39,8 @@
 #endif
 
 // How long one read or write on a TCP or TLS connection may wait before the
-// connection is taken as dead (WebSocket has its own limits).
+// connection is taken as dead; on WebSocket, how long received data may wait
+// for room in the receive buffer.
 #ifndef NATS_IO_TIMEOUT_MS
 #define NATS_IO_TIMEOUT_MS 10000
 #endif

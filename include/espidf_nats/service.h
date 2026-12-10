@@ -130,6 +130,17 @@ class NATSService {
     int64_t started_us_ = 0;  // monotonic: time since boot, at start()
     bool running_ = false;
 
+    // Guards endpoints_, control_sids_ and running_. The client task reads
+    // them (requests, INFO, STATS) while add_endpoint() may run on another
+    // task, and a vector that grows moves its elements. Recursive: a handler
+    // may add an endpoint. Handlers themselves run without it.
+    SemaphoreHandle_t lock_ = xSemaphoreCreateRecursiveMutex();
+    struct Lock {
+        SemaphoreHandle_t m;
+        explicit Lock(SemaphoreHandle_t m) : m(m) { if (m != NULL) xSemaphoreTakeRecursive(m, portMAX_DELAY); }
+        ~Lock() { if (m != NULL) xSemaphoreGiveRecursive(m); }
+    };
+
     // A wall clock before this (2024-01-01) has not been set: an ESP32 counts
     // from 1970 at boot until SNTP or the application sets it.
     static constexpr time_t CLOCK_SET_AFTER = 1704067200;
@@ -192,6 +203,7 @@ class NATSService {
     }
 
     void on_info(const nats_msg_t& m) {
+        Lock l(lock_);
         cJSON* o = identity("io.nats.micro.v1.info_response");
         cJSON_AddStringToObject(o, "description", description_.c_str());
         cJSON* eps = cJSON_AddArrayToObject(o, "endpoints");
@@ -207,6 +219,7 @@ class NATSService {
     }
 
     void on_stats(const nats_msg_t& m) {
+        Lock l(lock_);
         cJSON* o = identity("io.nats.micro.v1.stats_response");
         char started[32];
         format_started(started, sizeof(started));
@@ -229,12 +242,17 @@ class NATSService {
     }
 
     void on_request(size_t i, const nats_msg_t& m) {
-        if (i >= endpoints_.size()) return;
+        nats_service_handler_t handler;
+        {
+            Lock l(lock_);
+            if (i >= endpoints_.size()) return;
+            // A copy: a handler that adds an endpoint may move endpoints_.
+            handler = endpoints_[i].handler;
+        }
         int64_t t0 = monotonic_us();
         NATSServiceRequest r(nats, m);
-        // A copy: a handler that adds an endpoint may move endpoints_.
-        nats_service_handler_t handler = endpoints_[i].handler;
         handler(r);
+        Lock l(lock_);
         Endpoint& e = endpoints_[i];  // the handler may have added endpoints
         e.processing_ns += (uint64_t)(monotonic_us() - t0) * 1000ULL;
         e.num_requests++;
@@ -264,7 +282,10 @@ public:
         id_[22] = '\0';
     }
 
-    ~NATSService() { stop(); }
+    ~NATSService() {
+        stop();
+        if (lock_ != NULL) vSemaphoreDelete(lock_);
+    }
 
     NATSService(const NATSService&) = delete;
     NATSService& operator=(const NATSService&) = delete;
@@ -278,11 +299,12 @@ public:
     // Adds an endpoint. Its subject is name unless given; its queue group is
     // "q" unless given, and "" for none. Before start() it is subscribed by
     // start(); after, at once. False for an invalid name, or if subscribing
-    // failed.
+    // failed. Safe from any task, and from a handler.
     bool add_endpoint(const char* name, nats_service_handler_t handler,
                       const char* subject = NULL, const char* queue_group = "q",
                       const nats_metadata_t& metadata = {}) {
         if (!valid_name(name) || !handler) return false;
+        Lock l(lock_);
         Endpoint e;
         e.name = name;
         e.subject = (subject != NULL && subject[0] != '\0') ? subject : name;
@@ -301,6 +323,7 @@ public:
     // reconnect. False for an invalid name or version, or if a
     // subscription failed (stop() undoes the rest).
     bool start() {
+        Lock l(lock_);
         if (running_) return true;
         if (!valid_name(name_.c_str()) || version_.empty()) return false;
         started_us_ = monotonic_us();
@@ -336,6 +359,7 @@ public:
 
     // Unsubscribes everything. The destructor calls it.
     void stop() {
+        Lock l(lock_);
         for (int sid : control_sids_) nats->unsubscribe(sid);
         control_sids_.clear();
         for (Endpoint& e : endpoints_) {

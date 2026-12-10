@@ -55,6 +55,25 @@
 - **A JWT over about 1.9 KB could not log in**: CONNECT was built in a fixed
   2 KB buffer. The buffer is now sized to the credentials. (The server's own
   limit on a control line, 4 KB by default, still applies.)
+- **The WebSocket receive buffer overwrote unread data when full**, which
+  corrupted the stream. Received data now waits for room, holding the server
+  back as TCP would; after `NATS_IO_TIMEOUT_MS` with no room, the connection
+  is closed.
+- **A message over the client's size limits threw the stream out of step.**
+  Its payload was left to be read as protocol lines. It is now read past and
+  dropped, and the connection stays up. A MSG line that does not parse closes
+  the connection with `NATS_ERR_PROTOCOL_ERROR`.
+- **Adding a service endpoint after `start()` from another task could crash**:
+  the client task reads the endpoint list while it grew. `NATSService` now
+  locks it.
+- The header comment in `espidf_nats.h` listed a drain, which the client does
+  not have.
+
+### Changed
+
+- **`subscribe()` works before `connect()` and while disconnected.** It used
+  to fail with `NATS_ERR_NOT_CONNECTED`; the subscription is now kept and
+  sent on connecting, as every subscription is after a reconnect.
 
 ## 2.0.1 (2026-12-09)
 

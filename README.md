@@ -34,16 +34,17 @@ ESP32-C6, ESP-IDF 6.0.
 | Strings and certificates copied, caller may free its own | Tested | the puppet frees them right after construction, every scenario |
 | Connect over TCP, user and password | Tested | `TestPubSubRequest`, `TestBadPasswordRefused` |
 | Connected only once the server accepts CONNECT | Tested | `TestMTLS`, `TestBadPasswordRefused` |
-| Publish and subscribe | Tested | `TestPubSubRequest` |
+| Publish and subscribe; subscribe before connect and while disconnected | Tested | `TestPubSubRequest`, `TestSubscribeBeforeConnect`, `TestServerRestart` |
 | Flush (PING/PONG round trip) | Tested | every test that subscribes |
 | Request/reply | Tested | `TestPubSubRequest` |
 | No responders (status 503) | Tested | `TestNoResponders` |
-| Services (`NATSService`): `$SRV` PING, INFO, STATS; endpoints, groups, metadata, error replies | Tested, read with nats.go `micro` | `TestService` |
+| Services (`NATSService`): `$SRV` PING, INFO, STATS; endpoints, groups, metadata, error replies; endpoints added from another task while serving | Tested, read with nats.go `micro` | `TestService`, `TestServiceGrowsWhileServing` |
 | Blocking request: reply, timeout, no responders; refused from a callback | Tested | `TestBlockingRequest` |
 | Request timeout (async, `request_with_timeout`) | Tested | `TestBlockingRequest` (the blocking request is built on it), `TestJetStreamFetch` |
 | A late reply, after its request timed out, not taken by the next request | Tested | `TestLateReply` |
 | Own inbox prefix (`set_inbox_prefix`), so a device can be allowed only its own replies | Tested | `TestInboxPrefix` |
 | Receiving headers (HMSG) | Tested, status line only; `NATSHeaders::get` unit tested | `TestNoResponders`, `tests/host/test_headers.cpp` |
+| A message over the size limits dropped, the connection kept | Tested | `TestOversizedMessageSkipped` |
 | Publishing headers (HPUB) with `NATSHeaders` | Tested | `TestPublishHeaders` |
 | Permissions violation reported, connection kept | Tested | `TestDeniedSubscription` |
 | TLS (STARTTLS) verified against a CA | Tested, TLS 1.3 | `TestTLS`, `TestTLSMessagesSentTogether` |
@@ -64,7 +65,7 @@ ESP32-C6, ESP-IDF 6.0.
 | NKey seed alone; an unknown seed refused | Tested | `TestNKeySeed` |
 | Revoked user: auth disconnect, credential replaced with `set_creds`, reconnect | Tested | `TestCredentialReplaced` |
 | Token authentication | Tested | `TestToken` |
-| WebSocket (`ws://`, `wss://`), reconnect after a server restart | Tested | `TestWebSocket`, `TestWebSocketTLS` |
+| WebSocket (`ws://`, `wss://`), reconnect after a server restart; a burst bigger than the receive buffer | Tested | `TestWebSocket`, `TestWebSocketTLS`, `TestWebSocketBurst` |
 | JetStream domain (`set_jetstream_domain`) for KV and JetStream API requests | Tested | `TestJetStreamDomain` |
 | JetStream publish with ack, deduplication | Tested | `TestJetStreamPublish`, `test_pub_ack_*` |
 | JetStream fetch, ack, nak, nak with a delay; a short fetch ends and frees its subscription, heartbeats not passed on | Tested | `TestJetStreamFetch`, `TestJetStreamFetchEnds` |
@@ -575,7 +576,9 @@ nats.connect(0);                   // or: do not wait; on_connect says when it i
 ```
 
 Publish, subscribe and request from any task. `connect()` and `disconnect()`
-must not be called from a callback.
+must not be called from a callback. `subscribe()` works before `connect()` and
+while disconnected: the subscription is sent once the client connects, as all
+of them are after a reconnect.
 
 ### JetStream Support
 

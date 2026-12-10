@@ -22,7 +22,7 @@
  * - Detailed error codes
  * - Message buffering for offline support
  * - Exponential backoff reconnection
- * - Flush and drain for graceful shutdown
+ * - Flush: a PING/PONG round trip with the server
  *
  * This library is modularized into separate headers for better maintainability:
  * - config.h: Configuration defines and constants

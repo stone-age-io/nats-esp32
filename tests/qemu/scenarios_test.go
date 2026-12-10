@@ -250,6 +250,51 @@ func TestLateReply(t *testing.T) {
 	}
 }
 
+// subscribe() before connect(): the subscription is sent once connected.
+// (Subscribing while disconnected is in serverRestart.)
+func TestSubscribeBeforeConnect(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s, "presub=early.>"))
+	d.must("flush")
+	_ = peer.Publish("early.a", []byte("early"))
+	_ = peer.Flush()
+	if got := msgData(t, d.event("msg ", 10*time.Second)); got != "early" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// A message over the client's limits, here a header over NATS_MAX_HEADER_LEN
+// (8 KB), is read past and dropped: the connection stays up and the next
+// message arrives. Its payload holds a MSG line, which the client delivered
+// when it read the dropped payload as protocol.
+func TestOversizedMessageSkipped(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+	sid := d.must("sub big.>")
+	d.must("flush")
+
+	m := nats.NewMsg("big.one")
+	m.Header.Set("Pad", strings.Repeat("x", 9000))
+	m.Data = []byte("\r\nMSG big.injected " + sid + " 4\r\nevil\r\n")
+	if err := peer.PublishMsg(m); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.Publish("big.two", []byte("after"))
+	_ = peer.Flush()
+	if got := msgData(t, d.event("msg ", 10*time.Second)); got != "after" {
+		t.Fatalf("after an oversized message, got %q", got)
+	}
+	if r := d.must("metrics"); !strings.Contains(r, " reconnections=0") {
+		t.Fatalf("the connection should have stayed up: %s", r)
+	}
+}
+
 func msgData(t *testing.T, event string) string {
 	t.Helper()
 	f := strings.Fields(event)
@@ -803,6 +848,56 @@ func TestService(t *testing.T) {
 	}
 }
 
+// Endpoints added from another task while the service answers STATS: the
+// endpoint list grows while the client task reads it. INFO then lists them
+// all, and the last one answers.
+func TestServiceGrowsWhileServing(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+	d.must("service thermo 1.2.3")
+	d.must("flush")
+
+	stop := make(chan struct{})
+	done := make(chan int)
+	go func() {
+		n := 0
+		for {
+			select {
+			case <-stop:
+				done <- n
+				return
+			default:
+			}
+			if _, err := peer.Request("$SRV.STATS.thermo", nil, 5*time.Second); err == nil {
+				n++
+			}
+		}
+	}()
+	d.must("svcgrow 60")
+	close(stop)
+	if n := <-done; n == 0 {
+		t.Fatal("no STATS answered while the endpoints were added")
+	}
+
+	m, err := peer.Request("$SRV.INFO.thermo", nil, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info micro.Info
+	if err := json.Unmarshal(m.Data, &info); err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Endpoints) != 63 {
+		t.Fatalf("%d endpoints, want 63", len(info.Endpoints))
+	}
+	if r, err := peer.Request("e59", []byte("hi"), 5*time.Second); err != nil || string(r.Data) != "hi" {
+		t.Fatalf("e59: %v, %v", r, err)
+	}
+}
+
 // Issue 4.1: a .creds file is enough to connect: the client signs the
 // server's nonce itself.
 func TestCredsFile(t *testing.T) {
@@ -923,18 +1018,19 @@ func serverRestart(t *testing.T, s *testServer, d *device) {
 		t.Fatalf("want a network disconnect, got: %s", e)
 	}
 	d.must("pub restart.test " + b64("while down"))
+	d.must("sub restart.late")  // made while down: sent on reconnecting
 	time.Sleep(5 * time.Second) // a few reconnect attempts fail
 	s.start(t)
 
 	d.event("connected", 45*time.Second)
-	want := func(data string) {
+	want := func(subject, data string) {
 		t.Helper()
 		e := d.event("msg", 10*time.Second)
-		if f := strings.Fields(e); len(f) < 5 || f[2] != "restart.test" || unb64(t, f[4]) != data {
-			t.Fatalf("want %q on restart.test, got: %s", data, e)
+		if f := strings.Fields(e); len(f) < 5 || f[2] != subject || unb64(t, f[4]) != data {
+			t.Fatalf("want %q on %s, got: %s", data, subject, e)
 		}
 	}
-	want("while down")
+	want("restart.test", "while down")
 	if r := d.must("metrics"); !strings.Contains(r, " reconnections=1") {
 		t.Fatalf("one reconnection, got: %s", r)
 	}
@@ -943,7 +1039,11 @@ func serverRestart(t *testing.T, s *testServer, d *device) {
 	if err := peer.Publish("restart.test", []byte("after restart")); err != nil {
 		t.Fatal(err)
 	}
-	want("after restart")
+	want("restart.test", "after restart")
+	if err := peer.Publish("restart.late", []byte("subscribed while down")); err != nil {
+		t.Fatal(err)
+	}
+	want("restart.late", "subscribed while down")
 }
 
 // Issue 1.8: the same over WebSocket (ws://): pub/sub, request, and a server
@@ -957,6 +1057,36 @@ func TestWebSocket(t *testing.T) {
 
 	pubSubRequest(t, d, peer)
 	serverRestart(t, s, d)
+}
+
+// More than the WebSocket receive buffer (8 KB) at once, faster than the
+// device prints it: every message arrives whole and in order. The buffer
+// used to overwrite unread bytes when full.
+func TestWebSocketBurst(t *testing.T) {
+	s := startWSServer(t, nil)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(wsConnectArgs(s))
+	d.must("sub burst")
+	d.must("flush")
+
+	const n = 40
+	payload := func(i int) string { return fmt.Sprintf("%02d", i) + strings.Repeat(string(rune('a'+i%26)), 4000) }
+	for i := 0; i < n; i++ {
+		if err := peer.Publish("burst", []byte(payload(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = peer.Flush()
+	for i := 0; i < n; i++ {
+		if got := msgData(t, d.event("msg ", 30*time.Second)); got != payload(i) {
+			t.Fatalf("message %d: got %d bytes starting %q", i, len(got), got[:min(len(got), 8)])
+		}
+	}
+	if r := d.must("metrics"); !strings.Contains(r, " reconnections=0") {
+		t.Fatalf("the connection should have stayed up: %s", r)
+	}
 }
 
 // Issue 1.8: wss://, checking the server certificate against the run's CA and

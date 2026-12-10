@@ -590,14 +590,38 @@ private:
             ESP_LOGD(TAG, "Ignoring WebSocket frame op_code=%d", data->op_code);
             return;
         }
-        if (data->data_len > 0 && data->data_ptr != NULL) {
-            if (state_mutex != NULL) xSemaphoreTake(state_mutex, portMAX_DELAY);
-            if (rx_buffer != NULL) {
-                ESP_LOGD(TAG, "WS received %d bytes", data->data_len);
-                rx_buffer->write((const uint8_t*)data->data_ptr, data->data_len);
-            }
-            if (state_mutex != NULL) xSemaphoreGive(state_mutex);
+        if (data->data_len <= 0 || data->data_ptr == NULL) return;
+
+        if (state_mutex != NULL) xSemaphoreTake(state_mutex, portMAX_DELAY);
+        NATSUtil::RingBuffer* buf = rx_buffer;
+        if (state_mutex != NULL) xSemaphoreGive(state_mutex);
+        // Safe without the mutex: the buffer is deleted only after
+        // esp_websocket_client_stop(), which waits for this handler to return.
+        if (buf == NULL) return;
+        ESP_LOGD(TAG, "WS received %d bytes", data->data_len);
+
+        // When the buffer is full, wait for the client task to read, which
+        // holds the server back as a full TCP window would. Overwriting
+        // unread bytes corrupted the stream. A reader stuck this long, or a
+        // disconnect, ends the wait; the connection is then closed.
+        const uint8_t* p = (const uint8_t*)data->data_ptr;
+        size_t left = (size_t)data->data_len;
+        unsigned long start = NATSUtil::millis();
+        while (true) {
+            size_t n = buf->write(p, left);
+            p += n;
+            left -= n;
+            if (left == 0) return;
+            if (!ws_connected) return;
+            if (NATSUtil::millis() - start > NATS_IO_TIMEOUT_MS) break;
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
+        ESP_LOGE(TAG, "Receive buffer full for %d ms: closing", (int)NATS_IO_TIMEOUT_MS);
+        if (state_mutex != NULL) xSemaphoreTake(state_mutex, portMAX_DELAY);
+        ws_connected = false;
+        state = TRANSPORT_ERROR;
+        last_error = NATS_ERR_SOCKET_FAILED;
+        if (state_mutex != NULL) xSemaphoreGive(state_mutex);
     }
 
     void handle_error() {

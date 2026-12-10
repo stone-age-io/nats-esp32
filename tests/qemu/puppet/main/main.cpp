@@ -13,10 +13,12 @@
 //           [token=<b64>] [alt=<port>] (a second server, same host: failover)
 //           [more=<port>,<port>...]   (more servers, same host; 0 is refused)
 //           [dns=<ip>]   (the resolver for a hostname in <host>)
+//           [presub=<subject>]   (subscribed before connect(): a msg event each)
 //   disconnect                          (stays closed: no reconnect)
 //   setcreds <b64 .creds file>          replace the credential while running
 //   kvget <bucket> <key> <timeout ms>   -> @ok, then a reply, noresponders or timeout event
 //   service <name> <version>            -> @ok <id>: endpoints echo, fail, and grp.ping
+//   svcgrow <n>                         another task adds endpoints e0..e<n-1> (echo) to it
 //   settime <unix seconds>              set the wall clock, as SNTP would
 //   sub <subject>                       -> @ok <sid>
 //   pub <subject> <b64 data>
@@ -216,6 +218,7 @@ static void cmd_connect(char* args) {
     unsigned long ping_ms = 0;
     const char* inbox = NULL;  // points into args, used before this returns
     const char* domain = NULL;
+    const char* presub = NULL;  // subscribed before connect()
     replace(&opt_user, NULL);
     replace(&opt_pass, NULL);
     replace(&opt_ca, NULL);
@@ -250,6 +253,7 @@ static void cmd_connect(char* args) {
         else if (strcmp(k, "token") == 0) replace(&opt_token, unb64(v));
         else if (strcmp(k, "alt") == 0) alt_port = atoi(v);
         else if (strcmp(k, "more") == 0) more = v;
+        else if (strcmp(k, "presub") == 0) presub = v;
         else if (strcmp(k, "dns") == 0) {
             esp_netif_dns_info_t dns = {};
             dns.ip.type = ESP_IPADDR_TYPE_V4;
@@ -338,6 +342,10 @@ static void cmd_connect(char* args) {
     }
     if (inbox != NULL && !nats->set_inbox_prefix(inbox)) {
         out("@err inbox prefix");
+        return;
+    }
+    if (presub != NULL && nats->subscribe(presub, on_msg) < 0) {
+        out("@err presub %s", nats->last_error_string());
         return;
     }
     if (nats->connect()) {
@@ -571,6 +579,42 @@ static void cmd_service(char* args) {
     out("@ok %s", svc->id());
 }
 
+// svcgrow: another task adds n echo endpoints, e0 to e<n-1>, to the running
+// service, while the client task may be answering it.
+struct grow_t {
+    int n;
+    SemaphoreHandle_t done;
+    bool ok;
+};
+
+static void grow_task(void* arg) {
+    grow_t* g = (grow_t*)arg;
+    g->ok = true;
+    for (int i = 0; i < g->n; i++) {
+        char name[16];
+        snprintf(name, sizeof(name), "e%d", i);
+        if (!svc->add_endpoint(name, [](NATSServiceRequest& r) {
+                std::string data(r.data(), r.size());
+                r.respond(data.c_str());
+            })) {
+            g->ok = false;
+        }
+    }
+    xSemaphoreGive(g->done);
+    vTaskDelete(NULL);
+}
+
+static void cmd_svcgrow(char* args) {
+    char* count = strtok(args, " ");
+    if (svc == NULL || count == NULL) { out("@err usage"); return; }
+    grow_t g = {atoi(count), xSemaphoreCreateBinary(), false};
+    xTaskCreate(grow_task, "grow", 6144, &g, 5, NULL);
+    xSemaphoreTake(g.done, portMAX_DELAY);
+    vSemaphoreDelete(g.done);
+    if (g.ok) out("@ok");
+    else out("@err add_endpoint");
+}
+
 static void cmd_setcreds(char* args) {
     char* creds64 = strtok(args, " ");
     if (nats == NULL || creds64 == NULL) { out("@err usage"); return; }
@@ -609,6 +653,7 @@ static void handle(char* line) {
     else if (strcmp(line, "brequest") == 0) cmd_brequest(args);
     else if (strcmp(line, "kvget") == 0) cmd_kvget(args);
     else if (strcmp(line, "service") == 0) cmd_service(args);
+    else if (strcmp(line, "svcgrow") == 0) cmd_svcgrow(args);
     else if (strcmp(line, "setcreds") == 0) cmd_setcreds(args);
     else if (strcmp(line, "settime") == 0) {
         struct timeval tv = {};

@@ -447,23 +447,21 @@ void test_ringbuffer_wrap_around() {
     PASS();
 }
 
-void test_ringbuffer_overflow_drops_oldest() {
-    TEST("RingBuffer overflow drops oldest data");
+void test_ringbuffer_full_keeps_unread() {
+    TEST("RingBuffer full: write stops, unread data kept");
     NATSUtil::RingBuffer rb(8);  // capacity 8, usable 7 (one slot wasted)
-    uint8_t data[16];
-    memset(data, 'X', sizeof(data));
-    // Write more than capacity
+    const uint8_t* data = (const uint8_t*)"ABCDEFGHIJKLMNOP";
     size_t written = rb.write(data, 16);
-    ASSERT(written == 16, "all 16 bytes 'accepted' (oldest dropped)");
-    // Read what's available
+    ASSERT(written == 7, "only what fits is written");
+    ASSERT(rb.write(data + written, 16 - written) == 0, "nothing more while full");
+
     uint8_t out[16] = {};
-    size_t avail = rb.available();
-    ASSERT(avail > 0 && avail <= 7, "some data available (up to cap-1)");
-    rb.read(out, avail);
-    // All should be 'X' (same data)
-    for (size_t i = 0; i < avail; i++) {
-        ASSERT(out[i] == 'X', "data should be X");
-    }
+    ASSERT(rb.read(out, 3) == 3, "read 3");
+    ASSERT(memcmp(out, "ABC", 3) == 0, "oldest bytes intact");
+    // Room for 3 more: the rest of the stream, in order.
+    ASSERT(rb.write(data + written, 16 - written) == 3, "3 more fit");
+    ASSERT(rb.read(out, 16) == 7, "read the rest");
+    ASSERT(memcmp(out, "DEFGHIJ", 7) == 0, "in order, nothing lost");
     PASS();
 }
 
@@ -560,7 +558,7 @@ int main() {
     test_ringbuffer_partial_read();
     test_ringbuffer_read_byte();
     test_ringbuffer_wrap_around();
-    test_ringbuffer_overflow_drops_oldest();
+    test_ringbuffer_full_keeps_unread();
     test_ringbuffer_clear();
     test_ringbuffer_capacity();
     test_ringbuffer_null_safety();

@@ -1427,7 +1427,7 @@ class NATS {
             }
 
             // Legacy socket mode
-            char discard[16];
+            char discard[256];
             size_t remaining = n;
 
             if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
@@ -1459,6 +1459,25 @@ class NATS {
             }
 
             if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
+        }
+
+        // A MSG or HMSG line that does not parse. How many bytes of payload
+        // follow is unknown, so the stream cannot be followed: close.
+        void bad_msg_line(char* buf) {
+            ESP_LOGE(tag, "Unreadable message line from the server: closing");
+            last_error_code = NATS_ERR_PROTOCOL_ERROR;
+            free(buf);
+            close_connection();
+        }
+
+        // A message over this client's size limits: read past its payload
+        // and trailing CRLF, so the next line is a protocol line again, and
+        // drop it. Returning without reading it left the payload to be read
+        // as protocol lines.
+        void skip_msg(char* buf, size_t bytes) {
+            ESP_LOGE(tag, "Message of %zu bytes is over the size limits: dropped", bytes);
+            free(buf);
+            client_skip_bytes(bytes + 2);
         }
 
         char* client_readline(size_t cap = 128) {
@@ -1663,17 +1682,16 @@ class NATS {
             }
             if (argc == 0) { free(buf); return; }
             if (strcmp(argv[0], NATS_CTRL_MSG) == 0) {
-                if (argc != 4 && argc != 5) { free(buf); return; }
+                if (argc != 4 && argc != 5) { bad_msg_line(buf); return; }
                 char* endptr;
                 long sid_long = strtol(argv[2], &endptr, 10);
-                if (*endptr != '\0' || sid_long < 0 || sid_long > INT_MAX) { free(buf); return; }
+                if (*endptr != '\0' || sid_long < 0 || sid_long > INT_MAX) { bad_msg_line(buf); return; }
                 int sid = (int)sid_long;
 
                 long payload_size_long = strtol((argc == 5)? argv[4] : argv[3], &endptr, 10);
-                if (*endptr != '\0' || payload_size_long < 0 || payload_size_long > INT_MAX) { free(buf); return; }
+                if (*endptr != '\0' || payload_size_long < 0 || payload_size_long > INT_MAX) { bad_msg_line(buf); return; }
                 int payload_size = (int)payload_size_long;
-                // Check for integer overflow and enforce max payload size
-                if (payload_size < 0 || payload_size > NATS_MAX_PAYLOAD_SIZE) { free(buf); return; }
+                if (payload_size > NATS_MAX_PAYLOAD_SIZE) { skip_msg(buf, payload_size); return; }
 
                 // Read exactly payload_size bytes (binary safe)
                 char* payload_buf = client_read_bytes(payload_size);
@@ -1735,27 +1753,22 @@ class NATS {
             }
             else if (strcmp(argv[0], NATS_CTRL_HMSG) == 0) {
                 // HMSG <subject> <sid> [reply-to] <header bytes> <total bytes>
-                if (argc != 5 && argc != 6) { free(buf); return; }
+                if (argc != 5 && argc != 6) { bad_msg_line(buf); return; }
                 char* endptr;
                 long sid_long = strtol(argv[2], &endptr, 10);
-                if (*endptr != '\0' || sid_long < 0 || sid_long > INT_MAX) { free(buf); return; }
+                if (*endptr != '\0' || sid_long < 0 || sid_long > INT_MAX) { bad_msg_line(buf); return; }
                 int sid = (int)sid_long;
 
                 long header_size_long = strtol((argc == 6)? argv[4] : argv[3], &endptr, 10);
-                if (*endptr != '\0' || header_size_long < 0 || header_size_long > INT_MAX) { free(buf); return; }
+                if (*endptr != '\0' || header_size_long < 0 || header_size_long > INT_MAX) { bad_msg_line(buf); return; }
                 int header_size = (int)header_size_long;
-                // Enforce max header size
-                if (header_size > NATS_MAX_HEADER_LEN) { free(buf); return; }
 
                 long total_size_long = strtol((argc == 6)? argv[5] : argv[4], &endptr, 10);
-                if (*endptr != '\0' || total_size_long < 0 || total_size_long > INT_MAX) { free(buf); return; }
+                if (*endptr != '\0' || total_size_long < 0 || total_size_long > INT_MAX) { bad_msg_line(buf); return; }
                 int total_size = (int)total_size_long;
-                // Check for integer overflow and enforce max total size
-                if (total_size < 0 || total_size > NATS_MAX_PAYLOAD_SIZE + NATS_MAX_HEADER_LEN) { free(buf); return; }
-                // Validate that header_size doesn't exceed total_size (malicious server protection)
-                if (header_size < 0 || header_size > total_size) {
-                    ESP_LOGE(tag, "Invalid message sizes: header=%d, total=%d", header_size, total_size);
-                    free(buf);
+                if (header_size > total_size) { bad_msg_line(buf); return; }
+                if (header_size > NATS_MAX_HEADER_LEN || total_size > NATS_MAX_PAYLOAD_SIZE + NATS_MAX_HEADER_LEN) {
+                    skip_msg(buf, total_size);
                     return;
                 }
                 // Calculate data size from header and total sizes
@@ -3179,11 +3192,10 @@ class NATS {
             NATSUtil::secure_free(buf);
         }
 
+        // Works connected or not: while disconnected, or before connect(),
+        // the subscription is kept and sent to the server on connecting, as
+        // every subscription is after a reconnect.
         int subscribe(const char* subject, sub_cb cb, const char* queue = NULL, const int max_wanted = 0) {
-            if (!connected) {
-                last_error_code = NATS_ERR_NOT_CONNECTED;
-                return -1;
-            }
             // Validate subject format (Issues #26, #41) - wildcards allowed in subscribe
             if (!validate_subject_format(subject, true)) {
                 last_error_code = NATS_ERR_INVALID_SUBJECT;
