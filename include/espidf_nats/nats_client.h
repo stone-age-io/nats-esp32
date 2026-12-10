@@ -134,6 +134,9 @@ class NATS {
         volatile bool open_ok = false;
         volatile bool close_requested = false;
         volatile bool stop_requested = false;
+        // A write failed on another task. The client task closes the
+        // connection on its next turn; until then, publishes are buffered.
+        volatile bool broken = false;
         uint32_t task_stack = 8192;
         UBaseType_t task_priority = 5;
         BaseType_t task_core = tskNO_AFFINITY;
@@ -178,6 +181,7 @@ class NATS {
                     xEventGroupSetBits(task_events, EV_OPEN_DONE);
                     continue;
                 }
+                if (broken) close_connection();
                 process();
                 // Wait for data, or a moment, before the next turn.
                 if (transport != NULL && transport->is_connected()) {
@@ -2892,6 +2896,15 @@ class NATS {
         // knew the cause; anything else is the network. Subscriptions are kept,
         // and process() reconnects unless the application closed it.
         void close_connection() {
+            // Only the client task tears the connection down: it may be in
+            // the middle of reading the socket, TLS context or WebSocket
+            // buffer that this frees. A write that fails on another task
+            // leaves it the job, and on_disconnect runs where callbacks do.
+            if (task != NULL && !on_client_task()) {
+                broken = true;
+                return;
+            }
+            broken = false;
             nats_disconnect_reason_t reason = disconnect_reason;
             disconnect_reason = NATS_DISCONNECT_NETWORK;
             bool was_connected = connected;
@@ -3046,7 +3059,7 @@ class NATS {
                 last_error_code = NATS_ERR_INVALID_ARG;
                 return;
             }
-            if (!connected) {
+            if (!connected || broken) {
                 buffer_message(subject, msg, replyto, NULL);
                 return;
             }
@@ -3080,7 +3093,7 @@ class NATS {
                 last_error_code = NATS_ERR_INVALID_ARG;
                 return;
             }
-            if (!connected) {
+            if (!connected || broken) {
                 // Binary messages cannot be buffered (pending_msg_t is string-based)
                 // Set error code so caller knows the message was dropped
                 ESP_LOGW(tag, "Binary publish dropped: not connected (binary messages are not buffered)");
@@ -3116,7 +3129,7 @@ class NATS {
                 last_error_code = NATS_ERR_INVALID_ARG;
                 return;
             }
-            if (!connected) {
+            if (!connected || broken) {
                 buffer_message(subject, msg, replyto, headers);
                 return;
             }

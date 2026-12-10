@@ -66,6 +66,12 @@
 - **Adding a service endpoint after `start()` from another task could crash**:
   the client task reads the endpoint list while it grew. `NATSService` now
   locks it.
+- **A failed write on an application task closed the connection there**,
+  while the client task could be reading the socket, TLS context or
+  WebSocket buffer being freed, and `on_disconnect` ran on that task. Now
+  only the client task closes the connection: the other task marks it
+  broken, and publishes are buffered until the client task has closed it
+  and reconnected.
 - The header comment in `espidf_nats.h` listed a drain, which the client does
   not have.
 

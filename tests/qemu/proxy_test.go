@@ -21,6 +21,8 @@ import (
 //     connection, then stall it: a link that dies partway through a message.
 //   - hold() and release(): keep what the server sends on each open
 //     connection, then deliver it all, late.
+//   - reset(): close every open connection with a TCP reset, so the
+//     device's next write on it fails. New connections are forwarded.
 type proxy struct {
 	t      *testing.T
 	ln     net.Listener
@@ -46,6 +48,12 @@ type downlink struct {
 
 func startProxy(t *testing.T, s *testServer) *proxy {
 	t.Helper()
+	return startProxyTo(t, s.port)
+}
+
+// startProxyTo proxies to a local port, such as a server's WebSocket port.
+func startProxyTo(t *testing.T, port int) *proxy {
+	t.Helper()
 	ln, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +61,7 @@ func startProxy(t *testing.T, s *testServer) *proxy {
 	p := &proxy{
 		t:      t,
 		ln:     ln,
-		target: "127.0.0.1:" + strconv.Itoa(s.port),
+		target: "127.0.0.1:" + strconv.Itoa(port),
 		port:   ln.Addr().(*net.TCPAddr).Port,
 		cutAt:  -1,
 	}
@@ -100,6 +108,21 @@ func (p *proxy) release() {
 		d.dst.Write(d.pending)
 		d.pending = nil
 	})
+}
+
+// reset closes every open connection with a TCP reset (SO_LINGER 0).
+func (p *proxy) reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range p.conns {
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		c.Close()
+	}
+	p.conns = nil
+	p.stalled = nil
+	p.downs = nil
 }
 
 func (p *proxy) close() {

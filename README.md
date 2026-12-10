@@ -60,7 +60,7 @@ ESP32-C6, ESP-IDF 6.0.
 | Reconnect backoff with full jitter | Unit tested | `test_backoff_*` |
 | Multiple servers with failover | Tested | `TestFailover` |
 | DNS hostnames; TLS checks the certificate against the name | Tested | `TestDNSHostname` |
-| The client runs its own task: reads, PINGs, reconnects and callbacks, while the application publishes from another | Tested | every scenario: the puppet never drives the client |
+| The client runs its own task: reads, PINGs, reconnects and callbacks, while the application publishes from another; only the client task closes a connection | Tested | every scenario: the puppet never drives the client; `TestPublishWhileLinkResets` |
 | `.creds` file (JWT and NKey seed), signed on the device; a JWT over 2.5 KB | Tested | `TestCredsFile`, `TestLargeJWT`, `tests/host/test_nkeys.cpp` |
 | NKey seed alone; an unknown seed refused | Tested | `TestNKeySeed` |
 | Revoked user: auth disconnect, credential replaced with `set_creds`, reconnect | Tested | `TestCredentialReplaced` |

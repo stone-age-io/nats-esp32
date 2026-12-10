@@ -489,6 +489,45 @@ func TestLinkDiesMidMessage(t *testing.T) {
 	}
 }
 
+// Two tasks publishing while the link is reset under them, over TCP and
+// WebSocket. Whichever notices first, an app task's write or the client
+// task's read, the client task closes the connection: an app task closing it
+// freed the socket, TLS context or WebSocket buffer the client task could be
+// reading. Each time, one disconnect, a reconnect, and the burst finishes.
+func TestPublishWhileLinkResets(t *testing.T) {
+	s := startWSServer(t, nil) // TCP and WebSocket both
+	d := bootDevice(t)
+	d.checkSockets()
+	for _, c := range []struct {
+		name string
+		port int
+		opts []string
+	}{
+		{"tcp", s.port, nil},
+		{"ws", s.wsPort, []string{"ws=1"}},
+	} {
+		px := startProxyTo(t, c.port)
+		d.must(px.connectArgs(c.opts...))
+		d.must("flush")
+		for round := 0; round < 3; round++ {
+			res := make(chan string, 1)
+			go func() { res <- d.do("pubburst load 2000") }()
+			time.Sleep(300 * time.Millisecond)
+			px.reset()
+			if e := d.event("disconnected", 20*time.Second); !strings.HasPrefix(e, "disconnected network ") {
+				t.Fatalf("%s, round %d: want a network disconnect, got: %s", c.name, round, e)
+			}
+			d.event("connected", 30*time.Second)
+			if r := <-res; !strings.HasPrefix(r, "@ok") {
+				t.Fatalf("%s, round %d: pubburst: %s", c.name, round, r)
+			}
+		}
+		d.must("flush")
+		d.must("disconnect")
+		d.event("disconnected", 10*time.Second)
+	}
+}
+
 // Issue 2.2: a disconnect says why. The application closing it stays closed;
 // a revoked user is told apart from a dropped link.
 func TestDisconnectReasons(t *testing.T) {
