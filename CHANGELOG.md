@@ -46,14 +46,15 @@
   `request_with_timeout` that wants several replies.
 - **A late reply could answer the next request.** A request that timed out
   freed its sid, the next request took it at once, and a reply already on its
-  way to the first was delivered to the second. A request's subscription now
-  takes messages on its own inbox only.
+  way to the first was delivered to the second. A freed sid is now given out
+  again only once 32 others are free behind it (`NATS_SID_REUSE_DELAY`).
 - **A link that died mid-message blocked the client for good.** TCP and TLS
   reads and writes had no time limit, so the client task waited in `recv`
   forever and PINGs never ran. They now give up after `NATS_IO_TIMEOUT_MS`
   (10 s), and the client reconnects.
 - **A JWT over about 1.9 KB could not log in**: CONNECT was built in a fixed
-  2 KB buffer. The buffer is now sized to the credentials.
+  2 KB buffer. The buffer is now sized to the credentials. (The server's own
+  limit on a control line, 4 KB by default, still applies.)
 
 ## 2.0.1 (2026-12-09)
 

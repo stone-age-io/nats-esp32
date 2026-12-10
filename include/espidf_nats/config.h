@@ -65,6 +65,7 @@
 #define NATS_MAX_SUBJECTS 256           // Max subjects in stream config
 #define NATS_MAX_CREDENTIAL_LEN 1024    // Max username/password length
 #define NATS_MAX_SUBSCRIPTIONS 1024     // Max active subscriptions
+#define NATS_SID_REUSE_DELAY 32         // Freed sids waiting before one is reused
 
 // Protocol constants
 #define NATS_CR_LF "\r\n"

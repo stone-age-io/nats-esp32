@@ -60,7 +60,7 @@ ESP32-C6, ESP-IDF 6.0.
 | Multiple servers with failover | Tested | `TestFailover` |
 | DNS hostnames; TLS checks the certificate against the name | Tested | `TestDNSHostname` |
 | The client runs its own task: reads, PINGs, reconnects and callbacks, while the application publishes from another | Tested | every scenario: the puppet never drives the client |
-| `.creds` file (JWT and NKey seed), signed on the device; a JWT over 3 KB | Tested | `TestCredsFile`, `TestLargeJWT`, `tests/host/test_nkeys.cpp` |
+| `.creds` file (JWT and NKey seed), signed on the device; a JWT over 2.5 KB | Tested | `TestCredsFile`, `TestLargeJWT`, `tests/host/test_nkeys.cpp` |
 | NKey seed alone; an unknown seed refused | Tested | `TestNKeySeed` |
 | Revoked user: auth disconnect, credential replaced with `set_creds`, reconnect | Tested | `TestCredentialReplaced` |
 | Token authentication | Tested | `TestToken` |

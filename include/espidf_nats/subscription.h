@@ -55,9 +55,8 @@ class Sub {
         timeout_cb on_timeout;              // Timeout callback
         char* subject;                      // Subject (owned)
         char* queue;                        // Queue group for reconnection restoration (owned, nullable)
-        // A request's reply inbox. It is not restored on reconnect, and it
-        // takes messages on its own subject only: its sid may have been
-        // another request's a moment ago, whose late reply is still coming.
+        // A request's reply inbox: not restored on reconnect, and ended by a
+        // 4xx status as well as by its last message.
         bool inbox;
 
     private:
@@ -163,14 +162,6 @@ class Sub {
          */
         bool maxed() {
             return (max_wanted == 0)? false : received >= max_wanted;
-        }
-
-        /**
-         * Whether a message on this subject is for this subscription: an
-         * inbox takes its own subject only.
-         */
-        bool takes(const char* msg_subject) const {
-            return !inbox || subject == NULL || strcmp(subject, msg_subject) == 0;
         }
 
         /**

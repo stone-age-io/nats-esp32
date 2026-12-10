@@ -826,19 +826,19 @@ func TestCredsFile(t *testing.T) {
 	}
 }
 
-// A user JWT with many permissions is well over 2 KB, the CONNECT buffer's
-// old fixed size.
+// A user JWT with many permissions is over 2 KB, the CONNECT buffer's old
+// fixed size, and still inside the server's 4 KB control line limit.
 func TestLargeJWT(t *testing.T) {
 	a := startOperatorServer(t)
 	_, peerJWT, peerSeed, _ := a.user()
 	peer := a.s.peer(t, nats.UserJWTAndSeed(peerJWT, string(peerSeed)))
 	_, userJWT, _, creds := a.user(func(uc *jwt.UserClaims) {
-		for i := 0; i < 100; i++ {
+		for i := 0; i < 50; i++ {
 			uc.Pub.Allow.Add(fmt.Sprintf("devices.d%03d.telemetry.>", i))
 		}
 	})
-	if len(userJWT) < 3000 {
-		t.Fatalf("the JWT is only %d bytes", len(userJWT))
+	if len(userJWT) < 2500 || len(userJWT) > 3500 {
+		t.Fatalf("the JWT is %d bytes, want 2.5 to 3.5 KB", len(userJWT))
 	}
 
 	d := bootDevice(t)

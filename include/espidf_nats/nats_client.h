@@ -1696,12 +1696,10 @@ class NATS {
 
                 // Get callback and cache maxed check using reference counting (Issues #1, #7)
                 xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                // A sid we no longer have (a reply after its UNSUB) is read and
-                // dropped, and so is a late reply to an inbox whose sid a new
-                // request has taken since.
+                // A sid we no longer have (a reply after its UNSUB) is read and dropped.
                 Sub* sub = (size_t)sid < subs.size() ? subs[sid] : NULL;
                 bool will_max_out = false;
-                if (sub != NULL && !sub->is_marked_for_deletion() && sub->takes(argv[1])) {
+                if (sub != NULL && !sub->is_marked_for_deletion()) {
                     // Add reference to prevent deletion during callback
                     sub->add_ref();
                     // Cache whether this will max out BEFORE calling callback.
@@ -1800,12 +1798,10 @@ class NATS {
 
                 // Get callback and cache maxed check using reference counting (Issues #1, #7)
                 xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                // A sid we no longer have (a reply after its UNSUB) is read and
-                // dropped, and so is a late reply to an inbox whose sid a new
-                // request has taken since.
+                // A sid we no longer have (a reply after its UNSUB) is read and dropped.
                 Sub* sub = (size_t)sid < subs.size() ? subs[sid] : NULL;
                 bool will_max_out = false;
-                if (sub != NULL && !sub->is_marked_for_deletion() && sub->takes(argv[1])) {
+                if (sub != NULL && !sub->is_marked_for_deletion()) {
                     // Add reference to prevent deletion during callback
                     sub->add_ref();
                     // Cache whether this will max out BEFORE calling callback.
@@ -2214,18 +2210,25 @@ class NATS {
                 return -1;
             }
 
-            // send_sub false is a request's inbox: not restored on reconnect,
-            // and it takes messages on its own subject only.
+            // send_sub false is a request's inbox, which is not restored on
+            // reconnect: it keeps no subject.
             Sub* sub = new Sub(cb, max_wanted, timeout_ms, on_timeout,
-                               subject, send_sub ? queue : NULL, !send_sub);
+                               send_sub ? subject : NULL,
+                               send_sub ? queue : NULL, !send_sub);
             if (sub == NULL) {
                 xSemaphoreGiveRecursive(mutex);
                 last_error_code = NATS_ERR_OUT_OF_MEMORY;
                 return -1;
             }
 
+            // A freed sid is given out again only once NATS_SID_REUSE_DELAY
+            // others are free behind it. A message already on its way when
+            // its subscription ended (a reply just after its request timed
+            // out) still arrives under the old sid; handed straight to the
+            // next request, it would answer that one. The cost is at most
+            // that many unused slots.
             int sid;
-            if (free_sids.empty()) {
+            if (free_sids.size() <= NATS_SID_REUSE_DELAY) {
                 sid = subs.push_back(sub);
             } else {
                 sid = free_sids.pop();
