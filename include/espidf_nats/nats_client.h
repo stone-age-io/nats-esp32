@@ -134,8 +134,9 @@ class NATS {
         volatile bool open_ok = false;
         volatile bool close_requested = false;
         volatile bool stop_requested = false;
-        // A write failed on another task. The client task closes the
-        // connection on its next turn; until then, publishes are buffered.
+        // A write failed. The client task closes the connection on its next
+        // turn; until then, publishes are buffered. Set and cleared only
+        // under io_mutex: see close_connection().
         volatile bool broken = false;
         uint32_t task_stack = 8192;
         UBaseType_t task_priority = 5;
@@ -937,6 +938,7 @@ class NATS {
             if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
             bool up = transport->is_connected();
             if (up) *ret = line ? transport->send_line(data) : transport->send_data(data, len);
+            if (up && (*ret < 0 || (!line && (size_t)*ret != len))) broken = true;  // see close_connection()
             if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
             return up;
         }
@@ -1008,6 +1010,7 @@ class NATS {
                 }
             }
 
+            if (!success) broken = true;  // under io_mutex: see close_connection()
             if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
 
             if (!success) {
@@ -1093,6 +1096,7 @@ class NATS {
                 }
             }
 
+            if (need_disconnect) broken = true;  // under io_mutex: see close_connection()
             // Release mutex BEFORE calling disconnect() to avoid holding mutex across blocking operations
             if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
 
@@ -2290,6 +2294,10 @@ class NATS {
         void send_pending_messages() {
             // Process messages one at a time to avoid holding mutex during publish
             while (true) {
+                // Broken: publish() would buffer the message again, and this
+                // loop, on the client task, would never end. The client task
+                // closes the connection first; the next connect replays.
+                if (!connected || broken) break;
                 pending_msg_t pmsg = {};
                 bool has_message = false;
 
@@ -2921,11 +2929,12 @@ class NATS {
             // the middle of reading the socket, TLS context or WebSocket
             // buffer that this frees. A write that fails on another task
             // leaves it the job, and on_disconnect runs where callbacks do.
-            if (task != NULL && !on_client_task()) {
-                broken = true;
-                return;
-            }
-            broken = false;
+            //
+            // The failed write set broken while it held io_mutex, and this
+            // clears it under io_mutex. Set after it released the lock, the
+            // flag could land once the client task had already closed and
+            // reconnected, and break the next, healthy connection.
+            if (task != NULL && !on_client_task()) return;
             nats_disconnect_reason_t reason = disconnect_reason;
             disconnect_reason = NATS_DISCONNECT_NETWORK;
             bool was_connected = connected;
@@ -2944,6 +2953,7 @@ class NATS {
             if (transport != NULL) {
                 // Waits for a send in progress on another task: see transport_send().
                 if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
+                broken = false;
                 transport->disconnect();
                 if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                 // Don't clean up legacy resources when using transport
@@ -2956,6 +2966,7 @@ class NATS {
             // Under io_mutex, so a publish on another task never writes to a
             // socket or TLS context that is being freed.
             if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
+            broken = false;
             if (using_mbedtls_directly) {
                 cleanup_mbedtls();
             }

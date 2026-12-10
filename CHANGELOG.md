@@ -79,6 +79,12 @@
   failed read only marks the transport down: the client task then closes
   it under that lock. A close that finds a send in progress waits for it,
   up to its write timeout (`NATS_WEBSOCKET_SEND_TIMEOUT_MS`).
+- **A reconnect could hang the client task.** A send that failed on another
+  task marked the connection broken after it released the lock, so the mark
+  could land once the client task had already closed and reconnected. On
+  the new connection, replaying the offline buffer then put each message
+  straight back into the buffer, forever. The mark is now set and cleared
+  under the lock, and the replay stops when the connection is broken.
 - The header comment in `espidf_nats.h` listed a drain, which the client does
   not have.
 
