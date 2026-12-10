@@ -38,6 +38,12 @@
 #define NATS_MAX_RECONNECT_DELAY 30000UL
 #endif
 
+// How long one read or write on a TCP or TLS connection may wait before the
+// connection is taken as dead (WebSocket has its own limits).
+#ifndef NATS_IO_TIMEOUT_MS
+#define NATS_IO_TIMEOUT_MS 10000
+#endif
+
 #ifndef NATS_MAX_PENDING_MESSAGES
 #define NATS_MAX_PENDING_MESSAGES 100
 #endif

@@ -31,7 +31,8 @@
 //   flush                               (PING/PONG with the server)
 //   metrics                             -> @ok sent=<n> received=<n> reconnections=<n>
 //   jspub <subject> <b64 data> <msg id or ->  -> @ok, then a reply (the ack) or timeout event
-//   fetch <stream> <consumer> <batch> <timeout ms>  -> @ok, then a msg event each
+//   fetch <stream> <consumer> <batch> <timeout ms> [hb=<ms>]
+//                                       -> @ok, then a msg event each (idle heartbeats every hb ms)
 //   ack|nak <ack subject>               (a fetched message's reply subject)
 //   nakdelay <ack subject> <ms>
 //   kvput <bucket> <key> <b64 value>    -> @ok, then a reply (the ack) or timeout event
@@ -493,11 +494,13 @@ static void cmd_fetch(char* args) {
     char* consumer = strtok(NULL, " ");
     char* batch = strtok(NULL, " ");
     char* timeout = strtok(NULL, " ");
+    char* hb = strtok(NULL, " ");
     if (nats == NULL || stream == NULL || consumer == NULL || batch == NULL || timeout == NULL) { out("@err usage"); return; }
     unsigned long ms = strtoul(timeout, NULL, 10);
     jetstream_fetch_request_t req = {};
     req.batch = atoi(batch);
     req.expires = (int64_t)ms * 1000000LL;  // the server ends the pull when the client gives up
+    if (hb != NULL && strncmp(hb, "hb=", 3) == 0) req.heartbeat = (int64_t)strtoul(hb + 3, NULL, 10) * 1000000LL;
     if (nats->jetstream_fetch(stream, consumer, &req, on_msg, on_timeout, ms) < 0) out("@err fetch %s", nats->last_error_string());
     else out("@ok");
 }

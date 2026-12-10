@@ -7,11 +7,13 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/micro"
@@ -195,25 +197,56 @@ func TestRequestsFreeTheirSubscriptions(t *testing.T) {
 	d.must(connectArgs(s))
 	d.must("flush")
 
-	subs := func() (n uint32) {
-		t.Helper()
-		cz, err := s.srv.Connz(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, c := range cz.Conns {
-			n += c.NumSubs
-		}
-		return n
-	}
-	before := subs()
+	before := serverSubs(t, s)
 	for i := 0; i < 5; i++ {
 		d.must("request svc.echo " + b64("ping") + " 5000")
 		d.event("reply ", 10*time.Second)
 	}
 	d.must("flush")
-	if after := subs(); after != before {
+	if after := serverSubs(t, s); after != before {
 		t.Fatalf("%d subscriptions before five requests, %d after", before, after)
+	}
+}
+
+// serverSubs is the number of subscriptions the server has, on all clients.
+func serverSubs(t *testing.T, s *testServer) (n uint32) {
+	t.Helper()
+	cz, err := s.srv.Connz(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cz.Conns {
+		n += c.NumSubs
+	}
+	return n
+}
+
+// A reply that comes after its request timed out is not taken as the reply
+// to the next request, which is given the same sid. The proxy holds the
+// reply until the second request is out.
+func TestLateReply(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	if _, err := peer.Subscribe("svc.fast", func(m *nats.Msg) { _ = m.Respond([]byte("late")) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.Subscribe("svc.quiet", func(*nats.Msg) {}); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.Flush()
+	d := bootDevice(t)
+	d.checkSockets()
+	px := startProxy(t, s)
+	d.must(px.connectArgs())
+	d.must("flush")
+
+	px.hold()
+	d.must("request svc.fast " + b64("x") + " 1000")
+	d.event("timeout", 10*time.Second)
+	d.must("request svc.quiet " + b64("y") + " 3000")
+	px.release()
+	if e := d.event("", 10*time.Second); e != "timeout" {
+		t.Fatalf("the second request got: %s", e)
 	}
 }
 
@@ -376,6 +409,39 @@ func TestStaleConnection(t *testing.T) {
 		t.Fatalf("got %q after reconnecting", got)
 	}
 	d.noEvent("msg ", 2*time.Second)
+}
+
+// A link that dies partway through a message, without closing, ends the
+// connection within the I/O timeout (10 s), on TCP and on TLS. The client
+// task used to block in the read for good, so PINGs never noticed.
+func TestLinkDiesMidMessage(t *testing.T) {
+	p := newPKI(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	for _, c := range []struct {
+		name string
+		s    *testServer
+		opts []string
+	}{
+		{"tcp", startServer(t, nil), nil},
+		{"tls", startTLSServer(t, p, false), tlsOpts(p)},
+	} {
+		peer := c.s.peer(t)
+		px := startProxy(t, c.s)
+		d.must(px.connectArgs(c.opts...))
+		d.must("sub half")
+		d.must("flush")
+
+		px.stallMidNext()
+		_ = peer.Publish("half", []byte(strings.Repeat("x", 4000)))
+		_ = peer.Flush()
+		if e := d.event("disconnected", 25*time.Second); !strings.HasPrefix(e, "disconnected network ") {
+			t.Fatalf("%s: want a network disconnect, got: %s", c.name, e)
+		}
+		d.event("connected", 30*time.Second)
+		d.must("disconnect")
+		d.event("disconnected", 10*time.Second)
+	}
 }
 
 // Issue 2.2: a disconnect says why. The application closing it stays closed;
@@ -760,6 +826,36 @@ func TestCredsFile(t *testing.T) {
 	}
 }
 
+// A user JWT with many permissions is well over 2 KB, the CONNECT buffer's
+// old fixed size.
+func TestLargeJWT(t *testing.T) {
+	a := startOperatorServer(t)
+	_, peerJWT, peerSeed, _ := a.user()
+	peer := a.s.peer(t, nats.UserJWTAndSeed(peerJWT, string(peerSeed)))
+	_, userJWT, _, creds := a.user(func(uc *jwt.UserClaims) {
+		for i := 0; i < 100; i++ {
+			uc.Pub.Allow.Add(fmt.Sprintf("devices.d%03d.telemetry.>", i))
+		}
+	})
+	if len(userJWT) < 3000 {
+		t.Fatalf("the JWT is only %d bytes", len(userJWT))
+	}
+
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(a.s, "creds="+b64(string(creds))))
+
+	sub, err := peer.SubscribeSync("devices.d042.telemetry.temp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.Flush()
+	d.must("pub devices.d042.telemetry.temp " + b64("21.5"))
+	if m, err := sub.NextMsg(10 * time.Second); err != nil || string(m.Data) != "21.5" {
+		t.Fatalf("got %v, %v", m, err)
+	}
+}
+
 // Issue 4.1: a bare NKey seed is enough too; the client derives the public
 // key. A seed the server does not know is refused.
 func TestNKeySeed(t *testing.T) {
@@ -1021,6 +1117,44 @@ func TestJetStreamFetch(t *testing.T) {
 	}
 }
 
+// A fetch that gets fewer messages than its batch ends once, at the server's
+// 408 or the client's timeout, and frees its subscription. Idle heartbeats
+// are not passed on as messages.
+func TestJetStreamFetchEnds(t *testing.T) {
+	s, js := startJetStream(t)
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "WORK", Subjects: []string{"work.>"}, Storage: nats.MemoryStorage}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []string{"one", "two"} {
+		if _, err := js.Publish("work."+m, []byte(m)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := js.AddConsumer("WORK", &nats.ConsumerConfig{Durable: "dev", AckPolicy: nats.AckExplicitPolicy, AckWait: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+	d.must("flush")
+	before := serverSubs(t, s)
+
+	d.must("fetch WORK dev 10 3000 hb=500")
+	for _, want := range []string{"one", "two"} {
+		if got := msgData(t, d.event("msg ", 10*time.Second)); got != want {
+			t.Fatalf("fetched %q, want %q", got, want)
+		}
+	}
+	if e := d.event("", 10*time.Second); e != "timeout" && !strings.HasSuffix(e, " - -") {
+		t.Fatalf("want the fetch to end, got: %s", e)
+	}
+	d.noEvent("", 3*time.Second)
+	d.must("flush")
+	if after := serverSubs(t, s); after != before {
+		t.Fatalf("%d subscriptions before the fetch, %d after", before, after)
+	}
+}
+
 // Key-Value on a bucket an admin made: put, watch a change, delete.
 func TestKeyValue(t *testing.T) {
 	s, js := startJetStream(t)
@@ -1064,6 +1198,17 @@ func TestKeyValue(t *testing.T) {
 	jsAck(t, d.event("reply ", 10*time.Second))
 	if _, err := kv.Get("mode"); !errors.Is(err, nats.ErrKeyNotFound) {
 		t.Fatalf("after delete: %v", err)
+	}
+
+	// Keys may hold / and =, which the client's subject check refused.
+	d.must("kvput cfg wifi/ssid=home " + b64("on"))
+	jsAck(t, d.event("reply ", 10*time.Second))
+	if e, err := kv.Get("wifi/ssid=home"); err != nil || string(e.Value()) != "on" {
+		t.Fatalf("after put of wifi/ssid=home: %v, %v", e, err)
+	}
+	d.must("kvget cfg wifi/ssid=home 5000")
+	if f := strings.Fields(d.event("reply ", 10*time.Second)); unb64(t, f[1]) != "on" {
+		t.Fatalf("kv get of wifi/ssid=home: %v", f)
 	}
 }
 

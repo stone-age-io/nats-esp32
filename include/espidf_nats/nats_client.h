@@ -1155,7 +1155,14 @@ class NATS {
             // Build CONNECT JSON with appropriate auth fields
             // Include headers:true to enable HPUB/HMSG support
             // Include no_responders:true to get fast failure on request/reply with no subscribers
-            const size_t buf_size = 2048;
+            // Room for the fixed fields, a signature and public key, and each
+            // credential at its longest escaped (6 bytes a character). A
+            // fixed 2 KB refused a user JWT with many permissions.
+            size_t buf_size = 512;
+            if (user != NULL) buf_size += strlen(user) * 6;
+            if (pass != NULL) buf_size += strlen(pass) * 6;
+            if (auth_config.token != NULL) buf_size += strlen(auth_config.token) * 6;
+            if (auth_config.jwt != NULL) buf_size += strlen(auth_config.jwt);
             char* buf = (char*)malloc(buf_size);
             if (buf == NULL) {
                 ESP_LOGE(tag, "Failed to allocate CONNECT buffer");
@@ -1689,16 +1696,19 @@ class NATS {
 
                 // Get callback and cache maxed check using reference counting (Issues #1, #7)
                 xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                // A sid we no longer have (a reply after its UNSUB) is read and dropped.
+                // A sid we no longer have (a reply after its UNSUB) is read and
+                // dropped, and so is a late reply to an inbox whose sid a new
+                // request has taken since.
                 Sub* sub = (size_t)sid < subs.size() ? subs[sid] : NULL;
                 bool will_max_out = false;
-                if (sub != NULL && !sub->is_marked_for_deletion()) {
+                if (sub != NULL && !sub->is_marked_for_deletion() && sub->takes(argv[1])) {
                     // Add reference to prevent deletion during callback
                     sub->add_ref();
-                    // Clear timeout under mutex to prevent races with timeout check
-                    sub->clear_timeout();
-                    // Cache whether this will max out BEFORE calling callback
-                    will_max_out = (sub->max_wanted > 0 && sub->received + 1 >= sub->max_wanted);
+                    // Cache whether this will max out BEFORE calling callback.
+                    // A request also ends at a 4xx status: a fetch that
+                    // expired (408) or found nothing (404).
+                    will_max_out = (sub->max_wanted > 0 && sub->received + 1 >= sub->max_wanted) ||
+                                   (sub->inbox && e.status >= 400);
                 } else {
                     sub = NULL;  // Don't call callback if marked for deletion
                 }
@@ -1775,31 +1785,34 @@ class NATS {
                 metrics.msgs_received++;
                 metrics.bytes_received += total_size;
 
-                // Auto-respond to JetStream flow control (status 100 with a reply
-                // subject). Idle heartbeats are status 100 with no reply.
-                if (data_size == 0 && e.reply != NULL && e.reply[0] != '\0') {
-                    if (e.status == 100) {
-                        ESP_LOGD(tag, "Auto-responding to flow control heartbeat -> %s", e.reply);
+                // JetStream status 100: flow control, which has a reply subject
+                // and wants an empty answer, or an idle heartbeat, which has
+                // none. Neither is a message for the callback.
+                if (e.status == 100 && data_size == 0) {
+                    if (e.reply[0] != '\0') {
+                        ESP_LOGD(tag, "Answering flow control -> %s", e.reply);
                         publish(e.reply, "");
-                        // Don't deliver flow control messages to user callbacks
-                        free(full_buf);
-                        free(buf);
-                        return;
                     }
+                    free(full_buf);
+                    free(buf);
+                    return;
                 }
 
                 // Get callback and cache maxed check using reference counting (Issues #1, #7)
                 xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-                // A sid we no longer have (a reply after its UNSUB) is read and dropped.
+                // A sid we no longer have (a reply after its UNSUB) is read and
+                // dropped, and so is a late reply to an inbox whose sid a new
+                // request has taken since.
                 Sub* sub = (size_t)sid < subs.size() ? subs[sid] : NULL;
                 bool will_max_out = false;
-                if (sub != NULL && !sub->is_marked_for_deletion()) {
+                if (sub != NULL && !sub->is_marked_for_deletion() && sub->takes(argv[1])) {
                     // Add reference to prevent deletion during callback
                     sub->add_ref();
-                    // Clear timeout under mutex to prevent races with timeout check
-                    sub->clear_timeout();
-                    // Cache whether this will max out BEFORE calling callback
-                    will_max_out = (sub->max_wanted > 0 && sub->received + 1 >= sub->max_wanted);
+                    // Cache whether this will max out BEFORE calling callback.
+                    // A request also ends at a 4xx status: a fetch that
+                    // expired (408) or found nothing (404).
+                    will_max_out = (sub->max_wanted > 0 && sub->received + 1 >= sub->max_wanted) ||
+                                   (sub->inbox && e.status >= 400);
                 } else {
                     sub = NULL;  // Don't call callback if marked for deletion
                 }
@@ -2008,9 +2021,9 @@ class NATS {
                     return false;
                 }
 
-                // Valid characters: alphanumeric, '.', '-', '_', '*', '>', '$'
-                // Note: '$' is required for JetStream system subjects like $JS.API.*
-                if (!(isalnum(c) || c == '.' || c == '-' || c == '_' || c == '*' || c == '>' || c == '$')) {
+                // Any character but whitespace and control characters, as
+                // the server allows: KV keys use '/' and '=', for one.
+                if ((unsigned char)c <= ' ' || c == 0x7f) {
                     ESP_LOGE(tag, "Invalid character in subject: '%c' (0x%02x)", c, (unsigned char)c);
                     return false;
                 }
@@ -2141,7 +2154,7 @@ class NATS {
             size_t restored = 0;
             for (size_t i = 0; i < subs.size(); i++) {
                 Sub* sub = subs[i];
-                if (sub != NULL && !sub->is_marked_for_deletion() && sub->subject != NULL) {
+                if (sub != NULL && !sub->is_marked_for_deletion() && !sub->inbox && sub->subject != NULL) {
                     // Re-send SUB command with original SID
                     // SUB protocol: SUB <subject> [queue group] <sid>
                     if (sub->queue != NULL && sub->queue[0] != '\0') {
@@ -2201,11 +2214,10 @@ class NATS {
                 return -1;
             }
 
-            // Create subscription with subject/queue for potential restore
-            // Only store subject if send_sub is true (persistent subs that need restore)
+            // send_sub false is a request's inbox: not restored on reconnect,
+            // and it takes messages on its own subject only.
             Sub* sub = new Sub(cb, max_wanted, timeout_ms, on_timeout,
-                               send_sub ? subject : NULL,
-                               send_sub ? queue : NULL);
+                               subject, send_sub ? queue : NULL, !send_sub);
             if (sub == NULL) {
                 xSemaphoreGiveRecursive(mutex);
                 last_error_code = NATS_ERR_OUT_OF_MEMORY;
@@ -2271,15 +2283,13 @@ class NATS {
         }
 
     private:
+        // The socket blocks, with SO_RCVTIMEO and SO_SNDTIMEO set, so EAGAIN
+        // means the timeout ran out: an error, not WANT_READ or WANT_WRITE,
+        // which every caller retries forever.
         static int mbedtls_net_send_cb(void* ctx, const unsigned char* buf, size_t len) {
             int fd = *((int*)ctx);
             int ret = ::send(fd, buf, len, 0);
-            if (ret < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    return MBEDTLS_ERR_SSL_WANT_WRITE;
-                }
-                return MBEDTLS_ERR_NET_SEND_FAILED;
-            }
+            if (ret < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
             return ret;
         }
 
@@ -2287,9 +2297,7 @@ class NATS {
             int fd = *((int*)ctx);
             int ret = ::recv(fd, buf, len, 0);
             if (ret < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    return MBEDTLS_ERR_SSL_WANT_READ;
-                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_TIMEOUT;
                 return MBEDTLS_ERR_NET_RECV_FAILED;
             }
             return ret;
@@ -2811,6 +2819,12 @@ class NATS {
                     servers[current_server_idx].port);
 
                 if (try_connect_to_server(servers[current_server_idx])) {
+                    // A read or write that waits this long means the link is
+                    // dead. Without a limit, a link that dropped mid-message
+                    // left the client task blocked in recv for good.
+                    struct timeval io_timeout = {NATS_IO_TIMEOUT_MS / 1000, (NATS_IO_TIMEOUT_MS % 1000) * 1000};
+                    setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+                    setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
                     if (state_mutex != NULL) xSemaphoreTakeRecursive(state_mutex, portMAX_DELAY);
                     outstanding_pings = 0;
                     reconnect_attempts = 0;
@@ -3337,7 +3351,12 @@ class NATS {
 
         // ==================== JetStream Fetch Operations ====================
 
-        // Fetch messages with advanced options
+        // Fetch up to fetch_config->batch messages. The fetch ends, and frees
+        // its subscription, at the last of them; at a status message, which
+        // message_cb gets with e.status set (404: nothing to fetch with
+        // no_wait, 408: expires ran out); or after timeout_ms, when on_timeout
+        // runs, whether or not some messages came. Idle heartbeats are not
+        // passed on.
         int jetstream_fetch(const char* stream_name, const char* consumer_name,
                            const jetstream_fetch_request_t* fetch_config,
                            sub_cb message_cb, timeout_cb on_timeout = nullptr,

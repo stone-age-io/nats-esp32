@@ -33,6 +33,27 @@
   constructor picked the first server from the count it was given, not the
   servers it kept, and cleared the error validation had set. `connect()` with
   no server left returns false with `NATS_ERR_INVALID_CONFIG`.
+- **Subjects with `/`, `=` and other legal characters were refused**, so a KV
+  key like `wifi/ssid` could not be put or got: the publish was dropped and
+  the caller saw only a timeout. Any character but whitespace and control
+  characters is now allowed, as the server allows.
+- **A fetch that got fewer messages than its batch never ended.** Its first
+  message stopped the timeout, so the subscription stayed until
+  `NATS_MAX_SUBSCRIPTIONS`; polling with a fetch used them all up. A fetch
+  now ends at its last message, at a 404 or 408 status, or at the timeout,
+  when `on_timeout` runs even if some messages came. Idle heartbeats (status
+  100) are no longer passed to the callback. The same holds for any
+  `request_with_timeout` that wants several replies.
+- **A late reply could answer the next request.** A request that timed out
+  freed its sid, the next request took it at once, and a reply already on its
+  way to the first was delivered to the second. A request's subscription now
+  takes messages on its own inbox only.
+- **A link that died mid-message blocked the client for good.** TCP and TLS
+  reads and writes had no time limit, so the client task waited in `recv`
+  forever and PINGs never ran. They now give up after `NATS_IO_TIMEOUT_MS`
+  (10 s), and the client reconnects.
+- **A JWT over about 1.9 KB could not log in**: CONNECT was built in a fixed
+  2 KB buffer. The buffer is now sized to the credentials.
 
 ## 2.0.1 (2026-12-09)
 

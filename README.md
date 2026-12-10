@@ -41,6 +41,7 @@ ESP32-C6, ESP-IDF 6.0.
 | Services (`NATSService`): `$SRV` PING, INFO, STATS; endpoints, groups, metadata, error replies | Tested, read with nats.go `micro` | `TestService` |
 | Blocking request: reply, timeout, no responders; refused from a callback | Tested | `TestBlockingRequest` |
 | Request timeout (async, `request_with_timeout`) | Tested | `TestBlockingRequest` (the blocking request is built on it), `TestJetStreamFetch` |
+| A late reply, after its request timed out, not taken by the next request | Tested | `TestLateReply` |
 | Own inbox prefix (`set_inbox_prefix`), so a device can be allowed only its own replies | Tested | `TestInboxPrefix` |
 | Receiving headers (HMSG) | Tested, status line only; `NATSHeaders::get` unit tested | `TestNoResponders`, `tests/host/test_headers.cpp` |
 | Publishing headers (HPUB) with `NATSHeaders` | Tested | `TestPublishHeaders` |
@@ -53,20 +54,21 @@ ESP32-C6, ESP-IDF 6.0.
 | No socket left open after a refused or cut connect | Tested | `TestUntrustedServerRefused`, `TestBadPasswordRefused`, `TestTLSHandshakeCut` |
 | Disconnect reason: closed, authentication, network, stale | Tested | `TestDisconnectReasons`, `TestStaleConnection` |
 | A dead link noticed by PING (`set_ping_interval`), then reconnect with subscriptions restored | Tested | `TestStaleConnection` |
+| A link that dies mid-message noticed by the I/O timeout (`NATS_IO_TIMEOUT_MS`), TCP and TLS | Tested | `TestLinkDiesMidMessage` |
 | Reconnect after the server restarts, subscriptions restored | Tested | `TestServerRestart` |
 | Reconnect backoff with full jitter | Unit tested | `test_backoff_*` |
 | Multiple servers with failover | Tested | `TestFailover` |
 | DNS hostnames; TLS checks the certificate against the name | Tested | `TestDNSHostname` |
 | The client runs its own task: reads, PINGs, reconnects and callbacks, while the application publishes from another | Tested | every scenario: the puppet never drives the client |
-| `.creds` file (JWT and NKey seed), signed on the device | Tested | `TestCredsFile`, `tests/host/test_nkeys.cpp` |
+| `.creds` file (JWT and NKey seed), signed on the device; a JWT over 3 KB | Tested | `TestCredsFile`, `TestLargeJWT`, `tests/host/test_nkeys.cpp` |
 | NKey seed alone; an unknown seed refused | Tested | `TestNKeySeed` |
 | Revoked user: auth disconnect, credential replaced with `set_creds`, reconnect | Tested | `TestCredentialReplaced` |
 | Token authentication | Tested | `TestToken` |
 | WebSocket (`ws://`, `wss://`), reconnect after a server restart | Tested | `TestWebSocket`, `TestWebSocketTLS` |
 | JetStream domain (`set_jetstream_domain`) for KV and JetStream API requests | Tested | `TestJetStreamDomain` |
 | JetStream publish with ack, deduplication | Tested | `TestJetStreamPublish`, `test_pub_ack_*` |
-| JetStream fetch, ack, nak, nak with a delay | Tested | `TestJetStreamFetch` |
-| Key-Value get (a direct get, scopeable per key), put, delete, watch | Tested | `TestJetStreamDomain`, `TestKeyValue` |
+| JetStream fetch, ack, nak, nak with a delay; a short fetch ends and frees its subscription, heartbeats not passed on | Tested | `TestJetStreamFetch`, `TestJetStreamFetchEnds` |
+| Key-Value get (a direct get, scopeable per key), put, delete, watch; keys with `/` and `=` | Tested | `TestJetStreamDomain`, `TestKeyValue` |
 | Offline message buffering, replayed on reconnect | Tested | `TestServerRestart` |
 | Connection metrics: the reconnection count (`get_metrics`) | Tested | `TestServerRestart`, `TestWebSocket` |
 | Callbacks as `std::function` (lambdas that capture, member functions) | Tested, free functions; member function builds | every scenario; `example/` |
@@ -631,9 +633,9 @@ Fetch a batch from a pull consumer:
 jetstream_fetch_request_t fetch_config = {
     .batch = 10,                        // Fetch 10 messages
     .max_bytes = 1048576,               // Max 1 MB
-    .expires = 5000000000LL,            // 5 second timeout (nanoseconds)
+    .expires = 5000000000LL,            // Server ends the pull after 5 s (nanoseconds)
     .heartbeat = 1000000000LL,          // 1 second heartbeat
-    .no_wait = true                     // Don't wait if no messages
+    .no_wait = false                    // true: end at once if there is nothing
 };
 
 // Fetch messages
@@ -642,13 +644,16 @@ nats.jetstream_fetch(
     "order-processor",                  // consumer name
     &fetch_config,
     [](NATS::msg e) {
+        if (e.status != 0) return;      // 404 or 408: the fetch is over
         ESP_LOGI(TAG, "Message: %.*s", e.size, e.data);
         nats.jetstream_ack(e.reply);
     },
     []() { ESP_LOGW(TAG, "Fetch timeout"); },
-    5000
+    6000
 );
 ```
+
+A fetch ends at its last message, at a status message (404 when `no_wait` finds nothing, 408 when `expires` runs out), or at the timeout, whichever comes first. Then its subscription is freed, so polling with a fetch in a loop is fine. Idle heartbeats are not passed to the callback.
 
 ## Key-Value Store
 
@@ -908,6 +913,7 @@ Common configuration options can be customized by defining them before including
 #define NATS_RECONNECT_INTERVAL 1000UL           // Initial reconnect delay (ms)
 #define NATS_MAX_RECONNECT_DELAY 30000UL         // Max reconnect delay (ms)
 #define NATS_MAX_PENDING_MESSAGES 100            // Max buffered messages
+#define NATS_IO_TIMEOUT_MS 10000                 // A TCP/TLS read or write stuck this long ends the connection
 #include "espidf_nats.h"
 ```
 

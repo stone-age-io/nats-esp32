@@ -53,8 +53,12 @@ class Sub {
         unsigned long timeout_ms;           // Timeout in milliseconds (0 = no timeout)
         unsigned long request_time;         // Time when subscription was created
         timeout_cb on_timeout;              // Timeout callback
-        char* subject;                      // Subject for reconnection restoration (owned)
+        char* subject;                      // Subject (owned)
         char* queue;                        // Queue group for reconnection restoration (owned, nullable)
+        // A request's reply inbox. It is not restored on reconnect, and it
+        // takes messages on its own subject only: its sid may have been
+        // another request's a moment ago, whose late reply is still coming.
+        bool inbox;
 
     private:
         volatile int ref_count;             // Reference count for safe callback execution (atomic)
@@ -69,12 +73,13 @@ class Sub {
          * @param on_timeout Callback when timeout occurs
          * @param subj Subject to subscribe to (will be copied)
          * @param q Queue group (will be copied, can be NULL)
+         * @param inbox Whether this is a request's reply inbox
          */
         Sub(sub_cb cb, int max_wanted = 0, unsigned long timeout_ms = 0, timeout_cb on_timeout = nullptr,
-            const char* subj = NULL, const char* q = NULL) :
+            const char* subj = NULL, const char* q = NULL, bool inbox = false) :
             cb(cb), received(0), max_wanted(max_wanted),
             timeout_ms(timeout_ms), request_time(NATSUtil::millis()), on_timeout(on_timeout),
-            subject(NULL), queue(NULL),
+            subject(NULL), queue(NULL), inbox(inbox),
             ref_count(1), marked_for_deletion(false) {
             // Deep copy subject and queue for reconnection restoration
             if (subj != NULL) {
@@ -161,20 +166,24 @@ class Sub {
         }
 
         /**
+         * Whether a message on this subject is for this subscription: an
+         * inbox takes its own subject only.
+         */
+        bool takes(const char* msg_subject) const {
+            return !inbox || subject == NULL || strcmp(subject, msg_subject) == 0;
+        }
+
+        /**
          * Check if subscription has timed out
          * Returns false if already marked for deletion (response was received)
+         *
+         * Messages do not stop the clock: a request that wants several (a
+         * fetch) and gets fewer ends here, and frees its subscription.
          */
         bool timed_out() {
             if (timeout_ms == 0) return false;
             if (marked_for_deletion) return false;  // Already handled
             return (NATSUtil::millis() - request_time) > timeout_ms;
-        }
-
-        /**
-         * Clear the timeout (call when response is received)
-         */
-        void clear_timeout() {
-            timeout_ms = 0;
         }
 };
 

@@ -11,12 +11,16 @@ import (
 )
 
 // proxy sits between the device and a server, to break a connection in ways
-// stopping the server cannot. It does two things:
+// stopping the server cannot. It can:
 //
 //   - cut(n): close each new connection once the server has sent n bytes
 //     after its INFO line, so a TLS handshake can be cut partway.
 //   - stall(): stop forwarding on every open connection, leaving it open, as
 //     a dead link does. New connections are forwarded normally.
+//   - stallMidNext(): forward half of what the server sends next on each open
+//     connection, then stall it: a link that dies partway through a message.
+//   - hold() and release(): keep what the server sends on each open
+//     connection, then deliver it all, late.
 type proxy struct {
 	t      *testing.T
 	ln     net.Listener
@@ -26,7 +30,18 @@ type proxy struct {
 	mu      sync.Mutex
 	cutAt   int // -1: never
 	stalled []*atomic.Bool
+	downs   []*downlink
 	conns   []net.Conn
+}
+
+// downlink is the server-to-device side of one connection.
+type downlink struct {
+	mu      sync.Mutex
+	dst     net.Conn
+	stalled *atomic.Bool
+	half    bool // forward half of the next read, then stall
+	held    bool // keep reads in pending
+	pending []byte
 }
 
 func startProxy(t *testing.T, s *testServer) *proxy {
@@ -66,6 +81,27 @@ func (p *proxy) stall() {
 	p.mu.Unlock()
 }
 
+func (p *proxy) eachDown(f func(d *downlink)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, d := range p.downs {
+		d.mu.Lock()
+		f(d)
+		d.mu.Unlock()
+	}
+}
+
+func (p *proxy) stallMidNext() { p.eachDown(func(d *downlink) { d.half = true }) }
+func (p *proxy) hold()         { p.eachDown(func(d *downlink) { d.held = true }) }
+
+func (p *proxy) release() {
+	p.eachDown(func(d *downlink) {
+		d.held = false
+		d.dst.Write(d.pending)
+		d.pending = nil
+	})
+}
+
 func (p *proxy) close() {
 	p.ln.Close()
 	p.mu.Lock()
@@ -87,27 +123,49 @@ func (p *proxy) accept() {
 			continue
 		}
 		stalled := &atomic.Bool{}
+		down := &downlink{dst: dev, stalled: stalled}
 		p.mu.Lock()
 		cutAt := p.cutAt
 		p.stalled = append(p.stalled, stalled)
+		p.downs = append(p.downs, down)
 		p.conns = append(p.conns, dev, srv)
 		p.mu.Unlock()
 
 		closeBoth := func() { dev.Close(); srv.Close() }
-		go func() { pipe(dev, srv, stalled, -1); closeBoth() }()
-		go func() { pipe(srv, dev, stalled, cutAt); closeBoth() }()
+		go func() { pipe(dev, srv, stalled, -1, nil); closeBoth() }()
+		go func() { pipe(srv, dev, stalled, cutAt, down); closeBoth() }()
 	}
 }
 
 // pipe copies from src to dst until either fails. While stalled it reads and
 // drops, so the sender is not blocked and nothing arrives. With cutAt >= 0 it
 // returns once cutAt bytes after the first line (INFO) have been forwarded.
-func pipe(src, dst net.Conn, stalled *atomic.Bool, cutAt int) {
+// down, on the server-to-device side, can hold what is read or stall halfway.
+func pipe(src, dst net.Conn, stalled *atomic.Bool, cutAt int, down *downlink) {
 	buf := make([]byte, 4096)
 	seenInfo := false
 	after := 0
 	for {
 		n, err := src.Read(buf)
+		if n > 0 && down != nil && !stalled.Load() {
+			down.mu.Lock()
+			switch {
+			case down.half:
+				down.half = false
+				stalled.Store(true)
+				dst.Write(buf[:n/2])
+			case down.held:
+				down.pending = append(down.pending, buf[:n]...)
+			}
+			skip := stalled.Load() || len(down.pending) > 0
+			down.mu.Unlock()
+			if skip {
+				if err != nil {
+					return
+				}
+				continue
+			}
+		}
 		if n > 0 && !stalled.Load() {
 			out := buf[:n]
 			if cutAt >= 0 {

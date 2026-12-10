@@ -194,12 +194,17 @@ func startOperatorServer(t *testing.T) *account {
 }
 
 // user makes a user in the account: its public key, JWT and .creds file.
-func (a *account) user() (pub, userJWT string, seed, creds []byte) {
+// edit, if given, changes the claims before they are signed.
+func (a *account) user(edit ...func(*jwt.UserClaims)) (pub, userJWT string, seed, creds []byte) {
 	a.t.Helper()
 	u, _ := nkeys.CreateUser()
 	pub, _ = u.PublicKey()
 	seed, _ = u.Seed()
-	userJWT, err := jwt.NewUserClaims(pub).Encode(a.key)
+	uc := jwt.NewUserClaims(pub)
+	for _, e := range edit {
+		e(uc)
+	}
+	userJWT, err := uc.Encode(a.key)
 	if err != nil {
 		a.t.Fatal(err)
 	}
