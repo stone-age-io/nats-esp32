@@ -11,6 +11,7 @@
 //           [creds=<b64 .creds file>] [seed=<b64 nkey seed>]
 //           [ws=1]   (WebSocket, path /nats; with ca= or insecure=1, wss)
 //           [token=<b64>] [alt=<port>] (a second server, same host: failover)
+//           [more=<port>,<port>...]   (more servers, same host; 0 is refused)
 //           [dns=<ip>]   (the resolver for a hostname in <host>)
 //   disconnect                          (stays closed: no reconnect)
 //   setcreds <b64 .creds file>          replace the credential while running
@@ -20,6 +21,8 @@
 //   sub <subject>                       -> @ok <sid>
 //   pub <subject> <b64 data>
 //   hpub <subject> <header name> <b64 header value> <b64 data>
+//   pubburst <subject> <n>              two tasks publish n messages each, at once
+//   pubempty <subject>                  publishf(subject, "%s", "")
 //   request <subject> <b64 data> <timeout ms>   (async: @ok, then an event)
 //   brequest <subject> <b64 data> <timeout ms>  (blocking, from this task)
 //                                       -> @ok <b64 data>  or  @err <error name>
@@ -208,6 +211,7 @@ static void cmd_connect(char* args) {
     bool use_ws = false;
     const char* uri_scheme = NULL;  // uri=ws or uri=wss: create_websocket_uri
     int alt_port = 0;
+    const char* more = NULL;  // more=<port>,<port>...: points into args
     unsigned long ping_ms = 0;
     const char* inbox = NULL;  // points into args, used before this returns
     const char* domain = NULL;
@@ -244,6 +248,7 @@ static void cmd_connect(char* args) {
         else if (strcmp(k, "uri") == 0) uri_scheme = v;
         else if (strcmp(k, "token") == 0) replace(&opt_token, unb64(v));
         else if (strcmp(k, "alt") == 0) alt_port = atoi(v);
+        else if (strcmp(k, "more") == 0) more = v;
         else if (strcmp(k, "dns") == 0) {
             esp_netif_dns_info_t dns = {};
             dns.ip.type = ESP_IPADDR_TYPE_V4;
@@ -278,12 +283,20 @@ static void cmd_connect(char* args) {
         nats = NATS::create_websocket_uri(uri, opt_user, opt_pass, use_tls ? &tls : NULL);
     } else if (use_ws) {
         nats = NATS::create_websocket(opt_host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL, "/nats");
-    } else if (alt_port != 0) {
-        nats_server_t list[] = {
-            {opt_host, atoi(port), NATS_TRANSPORT_TCP, NULL},
-            {opt_host, alt_port, NATS_TRANSPORT_TCP, NULL},
-        };
-        nats = new NATS(list, 2, opt_user, opt_pass, use_tls ? &tls : NULL);
+    } else if (alt_port != 0 || more != NULL) {
+        nats_server_t list[8];
+        size_t n = 0;
+        list[n++] = {opt_host, atoi(port), NATS_TRANSPORT_TCP, NULL};
+        if (alt_port != 0) list[n++] = {opt_host, alt_port, NATS_TRANSPORT_TCP, NULL};
+        if (more != NULL) {
+            char* ports = strdup(more);
+            char* save = NULL;
+            for (char* p = strtok_r(ports, ",", &save); p != NULL && n < 8; p = strtok_r(NULL, ",", &save)) {
+                list[n++] = {opt_host, atoi(p), NATS_TRANSPORT_TCP, NULL};
+            }
+            free(ports);
+        }
+        nats = new NATS(list, n, opt_user, opt_pass, use_tls ? &tls : NULL);
     } else {
         nats = new NATS(opt_host, atoi(port), opt_user, opt_pass, use_tls ? &tls : NULL);
     }
@@ -349,6 +362,44 @@ static void cmd_pub(char* args) {
     if (data == NULL) { out("@err base64"); return; }
     nats->publish(subject, data);
     free(data);
+    out("@ok");
+}
+
+// pubburst: two tasks publish n messages each at once, "a<i>:" and "b<i>:"
+// then i%64 x's, so the server sees two writers on one connection.
+struct burst_t {
+    const char* subject;
+    int n;
+    char tag;
+    SemaphoreHandle_t done;
+};
+
+static void burst_task(void* arg) {
+    burst_t* b = (burst_t*)arg;
+    char buf[96];
+    for (int i = 0; i < b->n; i++) {
+        int len = snprintf(buf, sizeof(buf), "%c%d:", b->tag, i);
+        int pad = i % 64;
+        memset(buf + len, 'x', pad);
+        buf[len + pad] = '\0';
+        nats->publish(b->subject, buf);
+    }
+    xSemaphoreGive(b->done);
+    vTaskDelete(NULL);
+}
+
+static void cmd_pubburst(char* args) {
+    char* subject = strtok(args, " ");
+    char* count = strtok(NULL, " ");
+    if (nats == NULL || subject == NULL || count == NULL) { out("@err usage"); return; }
+    SemaphoreHandle_t done = xSemaphoreCreateCounting(2, 0);
+    burst_t a = {subject, atoi(count), 'a', done};
+    burst_t b = {subject, atoi(count), 'b', done};
+    xTaskCreate(burst_task, "burst_a", 4096, &a, 5, NULL);
+    xTaskCreate(burst_task, "burst_b", 4096, &b, 5, NULL);
+    xSemaphoreTake(done, portMAX_DELAY);
+    xSemaphoreTake(done, portMAX_DELAY);
+    vSemaphoreDelete(done);
     out("@ok");
 }
 
@@ -545,6 +596,12 @@ static void handle(char* line) {
     else if (strcmp(line, "sub") == 0) cmd_sub(args);
     else if (strcmp(line, "pub") == 0) cmd_pub(args);
     else if (strcmp(line, "hpub") == 0) cmd_hpub(args);
+    else if (strcmp(line, "pubburst") == 0) cmd_pubburst(args);
+    else if (strcmp(line, "pubempty") == 0) {
+        if (nats == NULL || args[0] == '\0') { out("@err usage"); return; }
+        nats->publishf(args, "%s", "");
+        out("@ok");
+    }
     else if (strcmp(line, "request") == 0) cmd_request(args);
     else if (strcmp(line, "brequest") == 0) cmd_brequest(args);
     else if (strcmp(line, "kvget") == 0) cmd_kvget(args);

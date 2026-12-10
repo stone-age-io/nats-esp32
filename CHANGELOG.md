@@ -14,6 +14,25 @@
   clock, so SNTP's first sync, which jumps it decades, ended waiting requests
   at once. They now count time since boot (`CLOCK_MONOTONIC`).
   `nats_connection_metrics_t.last_connect_time` is now milliseconds since boot.
+- **Two tasks publishing at once could corrupt the stream.** `publish()` and
+  `publish_binary()` wrote the PUB line and its payload as two writes, so
+  another task's PUB, a service reply or a PONG could land between them and
+  the server dropped the connection. They now send one buffer in one write,
+  as HPUB already did.
+- **A password with `"`, `\` or a control character could not log in.** The
+  escaping checked the wrong index and called a correct credential
+  truncated, so no CONNECT was sent. The auth token is now escaped too. When
+  no CONNECT can be built, the client closes the connection with
+  `NATS_ERR_INVALID_CONFIG` instead of sending PING and reading the server's
+  refusal as a bad credential.
+- **The offline buffer was not locked.** Publishing from two tasks while
+  disconnected, or during the replay after a reconnect, could corrupt it.
+- **`publishf()` and `publish_fmt()` crashed on empty output**, publishing and
+  freeing an unset pointer. They now publish an empty message.
+- **A server list with a refused entry could start past its end.** The
+  constructor picked the first server from the count it was given, not the
+  servers it kept, and cleared the error validation had set. `connect()` with
+  no server left returns false with `NATS_ERR_INVALID_CONFIG`.
 
 ## 2.0.1 (2026-12-09)
 

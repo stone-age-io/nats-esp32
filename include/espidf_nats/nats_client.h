@@ -502,9 +502,11 @@ class NATS {
                     last_error_code = NATS_ERR_INVALID_ARG;
                     this->pass = NULL;  // Reject invalid password
                 }
-                // Randomize initial server selection for load distribution
-                if (server_count > 1) {
-                    current_server_idx = NATSUtil::random(server_count);
+                // Randomize initial server selection for load distribution.
+                // From the servers kept, not server_count: one refused above
+                // would leave the index past the end of the list.
+                if (servers.size() > 1) {
+                    current_server_idx = NATSUtil::random((int)servers.size());
                 }
                 this->user = keep(this->user);
                 this->pass = keep(this->pass);
@@ -517,7 +519,8 @@ class NATS {
                 memset(&auth_config, 0, sizeof(nats_auth_config_t));
                 memset(server_nonce, 0, sizeof(server_nonce));
                 memset(&metrics, 0, sizeof(nats_connection_metrics_t));
-                last_error_code = NATS_ERR_NONE;
+                // last_error_code is left as validation set it: a refused
+                // server or credential stays visible to get_last_error().
                 server_max_payload = NATS_MAX_PAYLOAD_SIZE;  // Default, updated by INFO
                 mutex = xSemaphoreCreateRecursiveMutex();
                 io_mutex = xSemaphoreCreateRecursiveMutex();
@@ -972,11 +975,16 @@ class NATS {
                     if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                     return false;
                 }
-                ret = ::send(sockfd, data, len, 0);
-                if (ret < 0 || (size_t)ret != len) {
-                    ESP_LOGE(tag, "Socket send failed: %d", errno);
-                    last_error_code = NATS_ERR_SOCKET_FAILED;
-                    success = false;
+                size_t total_sent = 0;
+                while (total_sent < len) {
+                    ret = ::send(sockfd, data + total_sent, len - total_sent, 0);
+                    if (ret <= 0) {
+                        ESP_LOGE(tag, "Socket send failed: %d", errno);
+                        last_error_code = NATS_ERR_SOCKET_FAILED;
+                        success = false;
+                        break;
+                    }
+                    total_sent += (size_t)ret;
                 }
             }
 
@@ -1074,88 +1082,43 @@ class NATS {
             metrics.bytes_sent += len + strlen(NATS_CR_LF);
         }
 
-        void send_binary(const uint8_t* data, size_t len) {
-            if (data == NULL || len == 0) return;
-            ssize_t ret;
-            bool need_disconnect = false;
-
-            if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
-
-            if (using_mbedtls_directly && mbedtls_ssl != NULL) {
-                // Use mbedtls directly (STARTTLS mode); handle WANT_READ/WANT_WRITE
-                size_t total_sent = 0;
-                while (total_sent < len) {
-                    ret = mbedtls_ssl_write(mbedtls_ssl, data + total_sent, len - total_sent);
-                    if (NATS_TLS_IS_RETRYABLE(ret)) {
-                        vTaskDelay(pdMS_TO_TICKS(10));
-                        continue;
-                    }
-                    if (ret <= 0) {
-                        ESP_LOGE(tag, "mbedtls write failed: %d", (int)ret);
-                        last_error_code = NATS_ERR_SOCKET_FAILED;
-                        need_disconnect = true;
-                        break;
-                    }
-                    total_sent += ret;
-                }
-                if (!need_disconnect) {
-                    do {
-                        ret = mbedtls_ssl_write(mbedtls_ssl, (const unsigned char*)NATS_CR_LF, 2);
-                        if (NATS_TLS_IS_RETRYABLE(ret)) {
-                            vTaskDelay(pdMS_TO_TICKS(10));
-                            continue;
-                        }
-                        break;
-                    } while (true);
-                    if (ret < 0) {
-                        ESP_LOGE(tag, "mbedtls write CRLF failed: %d", (int)ret);
-                        last_error_code = NATS_ERR_SOCKET_FAILED;
-                        need_disconnect = true;
-                    }
-                }
-            } else {
-                if (sockfd < 0) {
-                    if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
-                    return;
-                }
-                size_t total_sent = 0;
-                while (total_sent < len) {
-                    ret = ::send(sockfd, data + total_sent, len - total_sent, 0);
-                    if (ret <= 0) {
-                        ESP_LOGE(tag, "Socket send failed: %d", errno);
-                        last_error_code = NATS_ERR_SOCKET_FAILED;
-                        need_disconnect = true;
-                        break;
-                    }
-                    total_sent += ret;
-                }
-                if (!need_disconnect) {
-                    ret = ::send(sockfd, NATS_CR_LF, 2, 0);
-                    if (ret < 0) {
-                        ESP_LOGE(tag, "Socket send CRLF failed: %d", errno);
-                        last_error_code = NATS_ERR_SOCKET_FAILED;
-                        need_disconnect = true;
-                    }
-                }
-            }
-
-            if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
-
-            if (need_disconnect) {
-                close_connection();
+        // PUB <subject> [reply-to] <#bytes>\r\n<payload>\r\n, in one buffer and
+        // one write. As two writes, another task's PUB, a service reply or a
+        // PONG could land between the line and its payload, and the server
+        // would read the wrong bytes as the payload. HPUB does the same.
+        void send_pub(const char* subject, const char* replyto, const uint8_t* data, size_t len) {
+            bool has_reply = replyto != NULL && replyto[0] != '\0';
+            size_t buf_size = 32 + strlen(subject) + (has_reply ? strlen(replyto) : 0) + len;
+            char* buf = (char*)malloc(buf_size);
+            if (buf == NULL) {
+                ESP_LOGE(tag, "Failed to allocate PUB buffer");
+                last_error_code = NATS_ERR_OUT_OF_MEMORY;
                 return;
             }
-
-            metrics.bytes_sent += len + 2;
+            int offset = has_reply
+                ? snprintf(buf, buf_size, "PUB %s %s %lu\r\n", subject, replyto, (unsigned long)len)
+                : snprintf(buf, buf_size, "PUB %s %lu\r\n", subject, (unsigned long)len);
+            if (len > 0) memcpy(buf + offset, data, len);
+            offset += len;
+            memcpy(buf + offset, NATS_CR_LF, 2);
+            offset += 2;
+            bool ok = send_raw(buf, offset);
+            free(buf);
+            if (!ok) return;
+            metrics.msgs_sent++;
+            metrics.bytes_sent += offset;
         }
 
+        // Sets *strp on every path: a malloc'd string, "" for empty output
+        // included, or NULL with -1 on error.
         int vasprintf(char** strp, const char* fmt, va_list ap) {
+            *strp = NULL;
             va_list ap2;
             va_copy(ap2, ap);
             char tmp[1];
             int size = vsnprintf(tmp, 1, fmt, ap2);
-            if (size <= 0) return size;
             va_end(ap2);
+            if (size < 0) return -1;
             size += 1;
             *strp = (char*)malloc(size * sizeof(char));
             if (*strp == NULL) {
@@ -1186,7 +1149,7 @@ class NATS {
             ~AuthLock() { if (m != NULL) xSemaphoreGiveRecursive(m); }
         };
 
-        void send_connect() {
+        bool send_connect() {
             // set_auth() may run on another task: hold its lock while reading auth_config.
             AuthLock lock(state_mutex);
             // Build CONNECT JSON with appropriate auth fields
@@ -1197,7 +1160,7 @@ class NATS {
             if (buf == NULL) {
                 ESP_LOGE(tag, "Failed to allocate CONNECT buffer");
                 last_error_code = NATS_ERR_OUT_OF_MEMORY;
-                return;
+                return false;
             }
 
             int offset = snprintf(buf, buf_size,
@@ -1216,7 +1179,7 @@ class NATS {
             if (offset < 0 || (size_t)offset >= buf_size) {
                 ESP_LOGE(tag, "CONNECT buffer overflow");
                 NATSUtil::secure_free(buf);
-                return;
+                return false;
             }
 
             // Add authentication fields based on method
@@ -1230,14 +1193,14 @@ class NATS {
                             json_escape(pass, escaped_pass, sizeof(escaped_pass)) < 0) {
                             ESP_LOGE(tag, "Failed to escape credentials");
                             NATSUtil::secure_free(buf);
-                            return;
+                            return false;
                         }
                         int n = snprintf(buf + offset, buf_size - offset,
                             ",\"user\":\"%s\",\"pass\":\"%s\"", escaped_user, escaped_pass);
                         if (n < 0 || (size_t)n >= (buf_size - (size_t)offset)) {
                             ESP_LOGE(tag, "CONNECT buffer overflow");
                             NATSUtil::secure_free(buf);
-                            return;
+                            return false;
                         }
                         offset += n;
                     }
@@ -1245,12 +1208,25 @@ class NATS {
 
                 case NATS_AUTH_TOKEN:
                     if (auth_config.token != NULL) {
+                        // Escaped like user and pass: a " or \ in the token
+                        // would otherwise break the JSON.
+                        size_t esc_size = strlen(auth_config.token) * 6 + 1;
+                        char* escaped_token = (char*)malloc(esc_size);
+                        if (escaped_token == NULL ||
+                            json_escape(auth_config.token, escaped_token, esc_size) < 0) {
+                            ESP_LOGE(tag, "Failed to escape token");
+                            last_error_code = NATS_ERR_OUT_OF_MEMORY;
+                            NATSUtil::secure_free(escaped_token);
+                            NATSUtil::secure_free(buf);
+                            return false;
+                        }
                         int n = snprintf(buf + offset, buf_size - offset,
-                            ",\"auth_token\":\"%s\"", auth_config.token);
+                            ",\"auth_token\":\"%s\"", escaped_token);
+                        NATSUtil::secure_free(escaped_token);
                         if (n < 0 || (size_t)n >= (buf_size - (size_t)offset)) {
                             ESP_LOGE(tag, "CONNECT buffer overflow");
                             NATSUtil::secure_free(buf);
-                            return;
+                            return false;
                         }
                         offset += n;
                     }
@@ -1268,7 +1244,7 @@ class NATS {
                         if (n < 0 || (size_t)n >= (buf_size - (size_t)offset)) {
                             ESP_LOGE(tag, "CONNECT buffer overflow");
                             NATSUtil::secure_free(buf);
-                            return;
+                            return false;
                         }
                         offset += n;
                     }
@@ -1282,7 +1258,7 @@ class NATS {
                             ESP_LOGE(tag, "NKey seed does not decode");
                             last_error_code = NATS_ERR_INVALID_CONFIG;
                             NATSUtil::secure_free(buf);
-                            return;
+                            return false;
                         }
                         uint8_t signature[64];
                         size_t sig_len = 64;
@@ -1302,7 +1278,7 @@ class NATS {
                                     if (n < 0 || (size_t)n >= (buf_size - (size_t)offset)) {
                                         ESP_LOGE(tag, "CONNECT buffer overflow");
                                         NATSUtil::secure_free(buf);
-                                        return;
+                                        return false;
                                     }
                                     offset += n;
                                     // Include nkey public key
@@ -1312,7 +1288,7 @@ class NATS {
                                         if (n2 < 0 || (size_t)n2 >= (buf_size - (size_t)offset)) {
                                             ESP_LOGE(tag, "CONNECT buffer overflow");
                                             NATSUtil::secure_free(buf);
-                                            return;
+                                            return false;
                                         }
                                         offset += n2;
                                     }
@@ -1334,14 +1310,14 @@ class NATS {
                             json_escape(pass, escaped_pass, sizeof(escaped_pass)) < 0) {
                             ESP_LOGE(tag, "Failed to escape credentials");
                             NATSUtil::secure_free(buf);
-                            return;
+                            return false;
                         }
                         int n = snprintf(buf + offset, buf_size - offset,
                             ",\"user\":\"%s\",\"pass\":\"%s\"", escaped_user, escaped_pass);
                         if (n < 0 || (size_t)n >= (buf_size - (size_t)offset)) {
                             ESP_LOGE(tag, "CONNECT buffer overflow");
                             NATSUtil::secure_free(buf);
-                            return;
+                            return false;
                         }
                         offset += n;
                     }
@@ -1353,11 +1329,12 @@ class NATS {
             if (close_n < 0 || (size_t)close_n >= (buf_size - (size_t)offset)) {
                 ESP_LOGE(tag, "CONNECT buffer overflow at close");
                 NATSUtil::secure_free(buf);
-                return;
+                return false;
             }
 
             send(buf);
             NATSUtil::secure_free(buf);
+            return true;
         }
 
         /**
@@ -1642,7 +1619,15 @@ class NATS {
                         // it has accepted CONNECT, and -ERR (or closes) if it has
                         // not: a bad credential, a revoked user, a refused client
                         // certificate. The connection counts from the PONG.
-                        send_connect();
+                        // If no CONNECT could be built (a credential too long
+                        // to escape, no memory), close rather than send PING
+                        // and have the server's refusal read as a bad credential.
+                        if (!send_connect()) {
+                            if (last_error_code != NATS_ERR_OUT_OF_MEMORY) last_error_code = NATS_ERR_INVALID_CONFIG;
+                            close_connection();
+                            free(buf);
+                            return;
+                        }
                         send(NATS_CTRL_PING);
                         awaiting_connect_pong = true;
                     }
@@ -1903,13 +1888,13 @@ class NATS {
         int json_escape(const char* src, char* dest, size_t dest_size) {
             if (src == NULL || dest == NULL || dest_size == 0) return -1;
 
-            size_t j = 0;
-            for (size_t i = 0; src[i] != '\0' && j < dest_size - 1; i++) {
+            size_t i = 0, j = 0;
+            for (; src[i] != '\0' && j + 1 < dest_size; i++) {
                 char c = src[i];
 
                 // Check if we need to escape this character
                 if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
-                    if (j >= dest_size - 2) {  // Need room for backslash + char + null
+                    if (j + 2 >= dest_size) {  // Need room for backslash + char + null
                         dest[j] = '\0';
                         return -1;  // Truncated
                     }
@@ -1927,7 +1912,7 @@ class NATS {
                     }
                 } else if ((unsigned char)c < 32) {
                     // Control characters: use \uXXXX notation
-                    if (j >= dest_size - 6) {  // Need room for \uXXXX + null
+                    if (j + 6 >= dest_size) {  // Need room for \uXXXX + null
                         dest[j] = '\0';
                         return -1;  // Truncated
                     }
@@ -1938,7 +1923,9 @@ class NATS {
             }
 
             dest[j] = '\0';
-            return (src[j] == '\0') ? (int)j : -1;  // Return -1 if truncated
+            // Truncated unless the whole source was read. (Not src[j]: j counts
+            // the output, which escaping makes longer than the input.)
+            return (src[i] == '\0') ? (int)j : -1;
         }
 
         /**
@@ -2131,7 +2118,18 @@ class NATS {
                 return;
             }
 
-            pending_messages.push(pmsg);
+            // Under mutex: app tasks push here while the client task pops in
+            // send_pending_messages(), and Queue is a plain linked list.
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+            bool full = pending_messages.size() >= max_pending_messages;
+            if (!full) pending_messages.push(pmsg);
+            xSemaphoreGiveRecursive(mutex);
+            if (full) {
+                free(pmsg.subject);
+                free(pmsg.message);
+                free(pmsg.reply_to);
+                free(pmsg.headers);
+            }
         }
 
         /**
@@ -2936,6 +2934,12 @@ class NATS {
             // The constructor only logs a bad TLS config: refuse it here, at
             // once, rather than retry a connection that cannot be checked.
             if (!validate_tls_config()) return false;
+            // Every server the constructor was given may have been refused.
+            if (servers.size() == 0) {
+                ESP_LOGE(tag, "connect(): no server to connect to");
+                last_error_code = NATS_ERR_INVALID_CONFIG;
+                return false;
+            }
             if (!start_task()) return false;
             xEventGroupClearBits(task_events, EV_OPEN_DONE);
             open_ok = false;
@@ -3016,20 +3020,7 @@ class NATS {
                 buffer_message(subject, msg, replyto, NULL);
                 return;
             }
-            // PUB protocol: PUB <subject> [reply-to] <#bytes>\r\n[payload]\r\n
-            // Note: reply-to is optional - don't include extra space if not present
-            if (replyto != NULL && replyto[0] != '\0') {
-                send_fmt("PUB %s %s %lu",
-                        subject,
-                        replyto,
-                        (unsigned long)msg_len);
-            } else {
-                send_fmt("PUB %s %lu",
-                        subject,
-                        (unsigned long)msg_len);
-            }
-            send((msg == NULL)? "" : msg);
-            metrics.msgs_sent++;
+            send_pub(subject, replyto, (const uint8_t*)msg, msg_len);
         }
         void publish(const char* subject, const bool msg) {
             publish(subject, (msg)? "true" : "false");
@@ -3066,14 +3057,7 @@ class NATS {
                 last_error_code = NATS_ERR_NOT_CONNECTED;
                 return;
             }
-            // PUB protocol: PUB <subject> [reply-to] <#bytes>\r\n[payload]\r\n
-            if (replyto != NULL && replyto[0] != '\0') {
-                send_fmt("PUB %s %s %zu", subject, replyto, data_len);
-            } else {
-                send_fmt("PUB %s %zu", subject, data_len);
-            }
-            send_binary(data, data_len);
-            metrics.msgs_sent++;
+            send_pub(subject, replyto, data, data_len);
         }
 
         void publish_with_headers(const char* subject, const char* headers, const char* msg = NULL, const char* replyto = NULL) {
@@ -3159,8 +3143,9 @@ class NATS {
             va_list args;
             va_start(args, fmt);
             char* buf;
-            vasprintf(&buf, fmt, args);
+            int ret = vasprintf(&buf, fmt, args);
             va_end(args);
+            if (ret < 0) return;
             publish(subject, buf);
             // Securely zero buffer before freeing (may contain sensitive data)
             NATSUtil::secure_free(buf);
@@ -3169,8 +3154,9 @@ class NATS {
             va_list args;
             va_start(args, fmt);
             char* buf;
-            vasprintf(&buf, fmt, args);
+            int ret = vasprintf(&buf, fmt, args);
             va_end(args);
+            if (ret < 0) return;
             publish(subject, buf);
             // Securely zero buffer before freeing (may contain sensitive data)
             NATSUtil::secure_free(buf);

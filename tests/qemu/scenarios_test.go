@@ -241,6 +241,90 @@ func TestBadPasswordRefused(t *testing.T) {
 	d.must(connectArgs(s, "user="+b64("device"), "pass="+b64("right")))
 }
 
+// A password or token with a quote, a backslash or a control character in it
+// is escaped into CONNECT's JSON, and the server accepts it.
+func TestCredentialEscaping(t *testing.T) {
+	const pass = "p\"w\\d\x01"
+	s := startServer(t, func(o *server.Options) {
+		o.Users = []*server.User{{Username: "device", Password: pass}}
+	})
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s, "user="+b64("device"), "pass="+b64(pass)))
+	d.must("flush")
+
+	const token = "t\"k\\n"
+	ts := startServer(t, func(o *server.Options) { o.Authorization = token })
+	d.must(connectArgs(ts, "token="+b64(token)))
+	d.must("flush")
+}
+
+// Servers the constructor refuses (port 0) are left out of the list: the
+// client connects to one it kept, and with none kept connect() says so
+// instead of reading past the end of the list.
+func TestServerList(t *testing.T) {
+	s := startServer(t, nil)
+	d := bootDevice(t)
+	d.checkSockets()
+	// The starting server is picked at random: try enough times that one
+	// past the end of the list would have come up.
+	for i := 0; i < 6; i++ {
+		d.must(connectArgs(s, "more=0,0,0"))
+		d.must("flush")
+	}
+	if r := d.do("connect " + hostFromDevice + " 0 more=0"); !strings.HasPrefix(r, "@err connect") {
+		t.Fatalf("no valid server, got: %s", r)
+	}
+}
+
+// Two tasks publish at once while the server PINGs the client task: each
+// PUB goes out in one write, so every payload arrives whole and the server
+// never drops the connection over a garbled one.
+func TestConcurrentPublish(t *testing.T) {
+	s := startServer(t, func(o *server.Options) { o.PingInterval = 100 * time.Millisecond })
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+
+	sub, err := peer.SubscribeSync("burst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.Flush()
+	const n = 300
+	d.must("pubburst burst " + strconv.Itoa(n))
+	seen := map[string]bool{}
+	for len(seen) < 2*n {
+		m, err := sub.NextMsg(10 * time.Second)
+		if err != nil {
+			t.Fatalf("after %d of %d messages: %v", len(seen), 2*n, err)
+		}
+		head, pad, ok := strings.Cut(string(m.Data), ":")
+		if !ok || len(head) < 2 || (head[0] != 'a' && head[0] != 'b') {
+			t.Fatalf("garbled payload %q", m.Data)
+		}
+		if i, err := strconv.Atoi(head[1:]); err != nil || pad != strings.Repeat("x", i%64) {
+			t.Fatalf("garbled payload %q", m.Data)
+		}
+		seen[head] = true
+	}
+	if m := d.must("metrics"); !strings.Contains(m, "reconnections=0") {
+		t.Fatalf("publishing from two tasks cost a reconnect: %s", m)
+	}
+
+	// publishf with empty output publishes an empty message.
+	empty, err := peer.SubscribeSync("empty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.Flush()
+	d.must("pubempty empty")
+	if m, err := empty.NextMsg(10 * time.Second); err != nil || len(m.Data) != 0 {
+		t.Fatalf("empty publishf: %v %v", m, err)
+	}
+}
+
 // Issue 1.2: a TLS handshake cut partway, 20 times at different points, leaves
 // no socket open, and the device can still connect afterwards.
 func TestTLSHandshakeCut(t *testing.T) {
