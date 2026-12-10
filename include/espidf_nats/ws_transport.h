@@ -364,7 +364,7 @@ public:
                     // Timeout - check if still connected
                     if (!ws_connected) {
                         free(buf);
-                        disconnect();
+                        fail();
                         return (char*)calloc(1, sizeof(char));
                     }
                     continue;  // Keep waiting
@@ -376,7 +376,7 @@ public:
                 // Buffer empty after wait - disconnection?
                 if (!ws_connected) {
                     free(buf);
-                    disconnect();
+                    fail();
                     return (char*)calloc(1, sizeof(char));
                 }
                 continue;
@@ -389,13 +389,13 @@ public:
                 if (cap >= NATS_MAX_LINE_SIZE) {
                     ESP_LOGE(TAG, "Line too long (exceeds %d bytes)", NATS_MAX_LINE_SIZE);
                     free(buf);
-                    disconnect();
+                    fail();
                     return (char*)calloc(1, sizeof(char));
                 }
                 if (cap > SIZE_MAX / 2) {
                     ESP_LOGE(TAG, "Readline buffer too large");
                     free(buf);
-                    disconnect();
+                    fail();
                     return (char*)calloc(1, sizeof(char));
                 }
                 cap *= 2;
@@ -403,7 +403,7 @@ public:
                 if (newbuf == NULL) {
                     ESP_LOGE(TAG, "Failed to realloc readline buffer");
                     free(buf);
-                    disconnect();
+                    fail();
                     return (char*)calloc(1, sizeof(char));
                 }
                 buf = newbuf;
@@ -440,7 +440,7 @@ public:
                 if (!rx_buffer->wait_for_data(5000)) {
                     if (!ws_connected) {
                         free(buf);
-                        disconnect();
+                        fail();
                         return NULL;
                     }
                     continue;
@@ -450,7 +450,7 @@ public:
             size_t bytes_read = rx_buffer->read((uint8_t*)(buf + total_read), n - total_read);
             if (bytes_read == 0 && !ws_connected) {
                 free(buf);
-                disconnect();
+                fail();
                 return NULL;
             }
             total_read += bytes_read;
@@ -470,7 +470,7 @@ public:
             if (rx_buffer->available() == 0) {
                 if (!rx_buffer->wait_for_data(5000)) {
                     if (!ws_connected) {
-                        disconnect();
+                        fail();
                         return;
                     }
                     continue;
@@ -480,7 +480,7 @@ public:
             size_t to_read = (remaining < sizeof(discard)) ? remaining : sizeof(discard);
             size_t bytes_read = rx_buffer->read(discard, to_read);
             if (bytes_read == 0 && !ws_connected) {
-                disconnect();
+                fail();
                 return;
             }
             remaining -= bytes_read;
@@ -621,6 +621,17 @@ private:
         ws_connected = false;
         state = TRANSPORT_ERROR;
         last_error = NATS_ERR_SOCKET_FAILED;
+        if (state_mutex != NULL) xSemaphoreGive(state_mutex);
+    }
+
+    // A read failed: mark the connection down, and leave the teardown to the
+    // client's close_connection(). It holds the lock a send on another task
+    // holds, so disconnect() never destroys the client under that send.
+    void fail() {
+        if (state_mutex != NULL) xSemaphoreTake(state_mutex, portMAX_DELAY);
+        ws_connected = false;
+        state = TRANSPORT_ERROR;
+        if (last_error == NATS_ERR_NONE) last_error = NATS_ERR_SOCKET_FAILED;
         if (state_mutex != NULL) xSemaphoreGive(state_mutex);
     }
 

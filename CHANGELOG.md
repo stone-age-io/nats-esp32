@@ -72,6 +72,13 @@
   only the client task closes the connection: the other task marks it
   broken, and publishes are buffered until the client task has closed it
   and reconnected.
+- **Over WebSocket, closing the connection could free the WebSocket client
+  while another task was sending on it.** Sends through the transport took
+  no lock, and a failed read destroyed the client from inside the read. Now
+  sends hold the same lock as the close, as they do over TCP and TLS, and a
+  failed read only marks the transport down: the client task then closes
+  it under that lock. A close that finds a send in progress waits for it,
+  up to its write timeout (`NATS_WEBSOCKET_SEND_TIMEOUT_MS`).
 - The header comment in `espidf_nats.h` listed a drain, which the client does
   not have.
 

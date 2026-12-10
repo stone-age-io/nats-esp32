@@ -928,20 +928,36 @@ class NATS {
             return true;
         }
 
+        // One write through the transport, under io_mutex as the socket path
+        // is: close_connection() destroys the WebSocket client under it, and
+        // must not while another task is in the middle of a send on it. The
+        // connected check is inside the lock for the same reason. Returns
+        // false, sending nothing, when the transport is not connected.
+        bool transport_send(const char* data, size_t len, bool line, int* ret) {
+            if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
+            bool up = transport->is_connected();
+            if (up) *ret = line ? transport->send_line(data) : transport->send_data(data, len);
+            if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
+            return up;
+        }
+
         // Send raw data without appending CRLF (for binary payloads)
         bool send_raw(const char* data, size_t len) {
             if (data == NULL || len == 0) return true;
 
             // Use transport if available
-            if (transport != NULL && transport->is_connected()) {
-                int ret = transport->send_data(data, len);
-                if (ret < 0 || (size_t)ret != len) {
+            if (transport != NULL) {
+                int ret = 0;
+                if (!transport_send(data, len, false, &ret)) {
+                    // Not connected: fall through, as before
+                } else if (ret < 0 || (size_t)ret != len) {
                     ESP_LOGE(tag, "Transport send_data failed");
                     last_error_code = transport->get_last_error();
                     close_connection();
                     return false;
+                } else {
+                    return true;
                 }
-                return true;
             }
 
             // Legacy socket mode
@@ -1005,16 +1021,19 @@ class NATS {
             size_t len = strlen(msg);
 
             // Use transport if available
-            if (transport != NULL && transport->is_connected()) {
-                int ret = transport->send_line(msg);
-                if (ret < 0) {
+            if (transport != NULL) {
+                int ret = 0;
+                if (!transport_send(msg, len, true, &ret)) {
+                    // Not connected: fall through, as before
+                } else if (ret < 0) {
                     ESP_LOGE(tag, "Transport send_line failed");
                     last_error_code = transport->get_last_error();
                     close_connection();
                     return;
+                } else {
+                    metrics.bytes_sent += len + strlen(NATS_CR_LF);
+                    return;
                 }
-                metrics.bytes_sent += len + strlen(NATS_CR_LF);
-                return;
             }
 
             // Legacy socket mode
@@ -2702,7 +2721,9 @@ class NATS {
                         return true;
                     } else {
                         ESP_LOGE(tag, "NATS handshake timeout via transport");
+                        if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
                         transport->disconnect();
+                        if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
                     }
                 } else {
                     ESP_LOGE(tag, "Transport connection failed: %s", transport->get_error_string());
@@ -2921,6 +2942,7 @@ class NATS {
 
             // Disconnect transport if using transport abstraction
             if (transport != NULL) {
+                // Waits for a send in progress on another task: see transport_send().
                 if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
                 transport->disconnect();
                 if (io_mutex != NULL) xSemaphoreGiveRecursive(io_mutex);
