@@ -2,6 +2,7 @@
 #define ESPIDF_NATS_UTIL_H
 
 #include <sys/time.h>
+#include <time.h>
 #include <esp_random.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,12 +37,15 @@ namespace NATSUtil {
     }
 
     /**
-     * Get current time in milliseconds
+     * Milliseconds since boot, for timeouts and intervals. Monotonic: SNTP
+     * or settimeofday() setting the wall clock does not move it, where a
+     * wall-clock reading would jump decades and end every wait at once.
+     * Wraps after 49 days; compare differences, never absolute values.
      */
     inline unsigned long millis() {
-        struct timeval tv;
-        gettimeofday(&tv, NULL);
-        return (tv.tv_sec * 1000UL) + (tv.tv_usec / 1000UL);
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return ((unsigned long)ts.tv_sec * 1000UL) + ((unsigned long)ts.tv_nsec / 1000000UL);
     }
 
     /**

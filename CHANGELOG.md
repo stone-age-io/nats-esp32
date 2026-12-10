@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A service's `started` said 1970** on a device whose clock was not set, and
+  stayed wrong when SNTP set the clock after `start()`. STATS now works it out
+  from the wall clock less the time the service has been up, so a later sync
+  corrects it. With the clock never set, `started` is `0001-01-01T00:00:00Z`,
+  which the micro clients read as unknown.
+- **Setting the wall clock upset the client's timers.** Timeouts, connect
+  waits, the reconnect delay and endpoint processing times read the wall
+  clock, so SNTP's first sync, which jumps it decades, ended waiting requests
+  at once. They now count time since boot (`CLOCK_MONOTONIC`).
+  `nats_connection_metrics_t.last_connect_time` is now milliseconds since boot.
+
 ## 2.0.1 (2026-12-09)
 
 Documentation and packaging only. Apart from the version string it reports in

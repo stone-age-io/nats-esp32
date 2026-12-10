@@ -71,7 +71,7 @@ typedef struct {
     uint64_t bytes_sent;               // Total bytes sent (including protocol)
     uint64_t bytes_received;           // Total bytes received
     uint32_t reconnections;            // Number of reconnections
-    unsigned long last_connect_time;   // Timestamp of last connection
+    unsigned long last_connect_time;   // Milliseconds since boot at the last connection
     unsigned long uptime;              // Milliseconds since connection
 } nats_connection_metrics_t;
 

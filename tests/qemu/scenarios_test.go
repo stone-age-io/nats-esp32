@@ -533,6 +533,32 @@ func TestJetStreamDomain(t *testing.T) {
 	d.event("noresponders", 10*time.Second)
 }
 
+// The client's timeouts count time since boot, not the wall clock: SNTP's
+// first sync jumps the clock decades, and that must neither end a waiting
+// request early nor drop the connection.
+func TestClockJump(t *testing.T) {
+	s := startServer(t, nil)
+	peer := s.peer(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+
+	// Someone listens, nobody answers: only the client's timeout ends it.
+	if _, err := peer.SubscribeSync("slow"); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.Flush()
+	d.must("request slow " + b64("anyone?") + " 5000")
+	d.must("settime " + strconv.FormatInt(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), 10))
+	d.noEvent("timeout", 3*time.Second)
+	d.event("timeout", 10*time.Second)
+
+	d.must("flush")
+	if m := d.must("metrics"); !strings.Contains(m, "reconnections=0") {
+		t.Fatalf("the clock jump cost a reconnect: %s", m)
+	}
+}
+
 // Issue 3.3: the device's service answers $SRV PING, INFO and STATS as
 // nats.go's micro types read them, and its endpoints reply, errors included.
 func TestService(t *testing.T) {
@@ -541,6 +567,7 @@ func TestService(t *testing.T) {
 	d := bootDevice(t)
 	d.checkSockets()
 	d.must(connectArgs(s))
+	serviceCmd := time.Now()
 	id := d.must("service thermo 1.2.3")
 	d.must("flush")
 
@@ -605,6 +632,24 @@ func TestService(t *testing.T) {
 				t.Fatalf("stats fail: %+v", e)
 			}
 		}
+	}
+
+	// The device's clock was never set: "started" is unknown, not 1970.
+	if !stats.Started.IsZero() {
+		t.Fatalf("started with no clock: %v", stats.Started)
+	}
+
+	// Set the clock after start(), as SNTP usually does: "started" is
+	// back-dated by the time the service has been up.
+	time.Sleep(2 * time.Second)
+	clock := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	d.must("settime " + strconv.FormatInt(clock.Unix(), 10))
+	up := time.Since(serviceCmd)
+	ask("$SRV.STATS", &stats)
+	// The device truncates to whole seconds, and QEMU's clock may run
+	// slower than the host's: allow for both.
+	if !stats.Started.Before(clock.Add(-time.Second)) || stats.Started.Before(clock.Add(-up-5*time.Second)) {
+		t.Fatalf("started %v: want within %v before %v", stats.Started, up, clock)
 	}
 }
 

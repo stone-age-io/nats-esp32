@@ -25,9 +25,14 @@
  * and .<name>.<id>), and each endpoint in queue group "q" unless told
  * otherwise. Handlers run on the client task, like every callback, and
  * respond before they return: a request's data is gone afterwards.
+ *
+ * STATS reports when start() ran from the wall clock, which an ESP32 only has
+ * once SNTP or the application sets it; it may be set after start(). Until
+ * then "started" is 0001-01-01T00:00:00Z, which the clients read as unknown.
  */
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
@@ -122,19 +127,40 @@ class NATSService {
     nats_metadata_t metadata_;
     std::vector<Endpoint> endpoints_;
     std::vector<int> control_sids_;
-    time_t started_ = 0;
+    int64_t started_us_ = 0;  // monotonic: time since boot, at start()
     bool running_ = false;
+
+    // A wall clock before this (2024-01-01) has not been set: an ESP32 counts
+    // from 1970 at boot until SNTP or the application sets it.
+    static constexpr time_t CLOCK_SET_AFTER = 1704067200;
+
+    // Time since boot. Setting the wall clock does not move it.
+    static int64_t monotonic_us() {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+    }
+
+    // When start() ran, as RFC 3339 UTC. Worked out now, from the wall clock
+    // less the time since start(), so it is right even if the clock was set
+    // after start(). With the clock never set, Go's zero time, which the micro
+    // clients read as unknown, instead of a 1970 date that looks real.
+    void format_started(char* out, size_t n) const {
+        time_t now = time(NULL);
+        if (now < CLOCK_SET_AFTER) {
+            snprintf(out, n, "0001-01-01T00:00:00Z");
+            return;
+        }
+        time_t started = now - (time_t)((monotonic_us() - started_us_) / 1000000LL);
+        struct tm tm;
+        gmtime_r(&started, &tm);
+        strftime(out, n, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    }
 
     static bool valid_name(const char* s) {
         if (s == NULL || s[0] == '\0') return false;
         size_t n = strlen(s);
         return strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == n;
-    }
-
-    static uint64_t now_us() {
-        struct timeval tv;
-        gettimeofday(&tv, NULL);
-        return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
     }
 
     static cJSON* metadata_json(const nats_metadata_t& md) {
@@ -183,9 +209,7 @@ class NATSService {
     void on_stats(const nats_msg_t& m) {
         cJSON* o = identity("io.nats.micro.v1.stats_response");
         char started[32];
-        struct tm tm;
-        gmtime_r(&started_, &tm);
-        strftime(started, sizeof(started), "%Y-%m-%dT%H:%M:%SZ", &tm);
+        format_started(started, sizeof(started));
         cJSON_AddStringToObject(o, "started", started);
         cJSON* eps = cJSON_AddArrayToObject(o, "endpoints");
         for (const Endpoint& e : endpoints_) {
@@ -206,13 +230,13 @@ class NATSService {
 
     void on_request(size_t i, const nats_msg_t& m) {
         if (i >= endpoints_.size()) return;
-        uint64_t t0 = now_us();
+        int64_t t0 = monotonic_us();
         NATSServiceRequest r(nats, m);
         // A copy: a handler that adds an endpoint may move endpoints_.
         nats_service_handler_t handler = endpoints_[i].handler;
         handler(r);
         Endpoint& e = endpoints_[i];  // the handler may have added endpoints
-        e.processing_ns += (now_us() - t0) * 1000ULL;
+        e.processing_ns += (uint64_t)(monotonic_us() - t0) * 1000ULL;
         e.num_requests++;
         if (r.failed) {
             e.num_errors++;
@@ -279,7 +303,7 @@ public:
     bool start() {
         if (running_) return true;
         if (!valid_name(name_.c_str()) || version_.empty()) return false;
-        started_ = time(NULL);
+        started_us_ = monotonic_us();
         running_ = true;
 
         const char* verbs[] = {"PING", "INFO", "STATS"};

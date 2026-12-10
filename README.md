@@ -521,6 +521,20 @@ Endpoints use queue group `q` unless given another, so several devices can
 serve one subject. Handlers run on the client task and must respond before
 they return.
 
+STATS reports when the service started, which needs the wall clock. An ESP32
+has none until something sets it: until then `started` is
+`0001-01-01T00:00:00Z`, which the Go, Rust and JS clients read as unknown.
+Set the clock with SNTP, before or after `start()`: `started` is worked out
+from the time the service has been up, so a later sync still gives the right
+value.
+
+```c
+#include "esp_netif_sntp.h"
+
+esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+esp_netif_sntp_init(&sntp);                       // syncs in the background
+```
+
 ### Authentication with a .creds file or an NKey
 
 ```c

@@ -16,6 +16,7 @@
 //   setcreds <b64 .creds file>          replace the credential while running
 //   kvget <bucket> <key> <timeout ms>   -> @ok, then a reply, noresponders or timeout event
 //   service <name> <version>            -> @ok <id>: endpoints echo, fail, and grp.ping
+//   settime <unix seconds>              set the wall clock, as SNTP would
 //   sub <subject>                       -> @ok <sid>
 //   pub <subject> <b64 data>
 //   hpub <subject> <header name> <b64 header value> <b64 data>
@@ -50,6 +51,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
@@ -548,6 +550,12 @@ static void handle(char* line) {
     else if (strcmp(line, "kvget") == 0) cmd_kvget(args);
     else if (strcmp(line, "service") == 0) cmd_service(args);
     else if (strcmp(line, "setcreds") == 0) cmd_setcreds(args);
+    else if (strcmp(line, "settime") == 0) {
+        struct timeval tv = {};
+        tv.tv_sec = (time_t)strtoll(args, NULL, 10);
+        if (tv.tv_sec <= 0 || settimeofday(&tv, NULL) != 0) out("@err usage");
+        else out("@ok");
+    }
     else if (strcmp(line, "subreq") == 0) cmd_subreq(args);
     else if (strcmp(line, "jspub") == 0) cmd_jspub(args);
     else if (strcmp(line, "fetch") == 0) cmd_fetch(args);
