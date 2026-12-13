@@ -85,6 +85,12 @@ and ESP-IDF version in its README row under "Checked by".
 client reports in CONNECT, so the hardware checklist was not run again: the
 2.0.0 rows stand for it.
 
+3.0.0 was tagged without the checklist too, for the same reason. It changes
+only where Ed25519, SHA-256 and base64 come from; CI checks each against
+known answers (host tests) and the QEMU suite signs in with NKeys and
+`.creds` on both ESP-IDF lines. The 2.1.0 gap stands: run the checklist
+before the next release.
+
 2.1.0 was tagged without the checklist: the machine it was released from had
 no Docker for the test servers. CI's QEMU suite passed on both ESP-IDF lines.
 Everything new in 2.1.0 (Object Store, OTA, the consumers, the KV writes, NKey

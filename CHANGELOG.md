@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.0.0 (unreleased)
+## 3.0.0 (2026-12-13)
 
 No libsodium. nats-esp32 now links into any ESP-IDF project, whatever
 crypto library that project brings: an ESPHome build with an encrypted

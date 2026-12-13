@@ -1192,6 +1192,11 @@ Common configuration options can be customized by defining them before including
 
 ## Version History
 
+### 3.0.0 (2026-12-13)
+- **No libsodium.** Ed25519 is a vendored Monocypher, so the component links into any ESP-IDF project, an ESPHome build with an encrypted `api:` included. The example image on an ESP32-C3 is 108 KB smaller.
+- **Breaking:** `sodium.h` no longer comes with the component. Code that calls libsodium itself must add `espressif/libsodium` to its own manifest; `NATSSha256` (`sha256.h`) replaces `crypto_hash_sha256_*`.
+- Signatures, seeds and the API are unchanged. The board checklist was not run for this release.
+
 ### 2.1.0 (2026-12-12)
 - **Object Store and OTA:** `obj_get()` reads an object with its digest checked; `nats_ota_update()` writes one into the next OTA partition. `example/ota` updates itself when a KV key names a new version.
 - **Consumers:** `consume()` pulls from a durable consumer without end; `ordered_consume()` reads a stream in order; `kv_mirror()` keeps a copy of a bucket in step.
