@@ -70,6 +70,7 @@ ESP32-C6, ESP-IDF 6.0.
 | JetStream publish with ack, deduplication | Tested | `TestJetStreamPublish`, `test_pub_ack_*` |
 | JetStream fetch, ack, nak, nak with a delay; a short fetch ends and frees its subscription, heartbeats not passed on | Tested | `TestJetStreamFetch`, `TestJetStreamFetchEnds` |
 | Key-Value get (a direct get, scopeable per key), put, delete, watch; keys with `/` and `=` | Tested | `TestJetStreamDomain`, `TestKeyValue` |
+| Key-Value mirror: every key's current entry, deletes included, then each change; a delete missed while the link was down arrives after the reconnect; resume after a revision | Tested | `TestKeyValueMirror`, `test_ack_subject_*` |
 | Offline message buffering, replayed on reconnect | Tested | `TestServerRestart` |
 | Connection metrics: the reconnection count (`get_metrics`) | Tested | `TestServerRestart`, `TestWebSocket` |
 | Callbacks as `std::function` (lambdas that capture, member functions) | Tested, free functions; member function builds | every scenario; `example/` |
@@ -77,7 +78,9 @@ ESP32-C6, ESP-IDF 6.0.
 
 JetStream and Key-Value work on streams, consumers and buckets that already
 exist: an admin creates them (for example with the `nats` CLI), not the device.
-The client has no API for creating, changing or deleting them.
+The client has no API for creating, changing or deleting them. The one
+exception is the ephemeral consumer `kv_mirror()` makes for itself, which the
+server removes once nobody reads it.
 
 A device that can connect to either a leaf node or the hub should set the
 JetStream domain the buckets live in, `set_jetstream_domain("hub")`: without
@@ -716,6 +719,42 @@ nats.kv_watch(
     }
 );
 ```
+
+### Mirroring a Bucket
+
+`kv_mirror` keeps a copy of a bucket's keys in step, as nats.go's `WatchAll`
+does: every key's current entry first, a deleted key's delete marker
+included, then each change. It survives reconnects: after one, it carries on
+from the last revision it delivered, so a key deleted while the device was
+offline still arrives as `NATS_KV_DEL`. `on_synced` runs each time it has
+caught up, after the first pass and after every restart.
+
+```c
+int id = nats.kv_mirror("device-config", ">",
+    [](const nats_kv_entry_t& e) {
+        if (e.op == NATS_KV_PUT) {
+            store_put(e.key, e.value, e.size);   // e.value is not NUL-terminated
+        } else {
+            store_delete(e.key);                 // NATS_KV_DEL or NATS_KV_PURGE
+        }
+        saved_revision = e.revision;             // optional: to resume after a reboot
+    },
+    []() { ESP_LOGI(TAG, "config in step with the bucket"); });
+
+// After a reboot, only the changes since a saved revision, deletes included:
+nats.kv_mirror("device-config", ">", on_entry, on_synced, saved_revision);
+
+nats.kv_mirror_stop(id);
+```
+
+It is an ephemeral, ordered push consumer on `KV_<bucket>`, with flow control
+and an idle heartbeat; a gap in its deliveries, or a consumer gone silent,
+restarts it after the last revision delivered. The device's role must allow
+publishing to `$JS.API.CONSUMER.CREATE.KV_<bucket>.>` and `$JS.FC.>`, and
+receiving on its inbox prefix. It needs nats-server 2.9 or later. A delete is
+seen only while the bucket keeps its delete marker: do not give a mirrored
+bucket a marker TTL or max age, or purge its deletes, if a device may be
+offline across it.
 
 ### Deleting Keys
 

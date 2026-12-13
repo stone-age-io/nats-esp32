@@ -58,6 +58,9 @@ class Sub {
         // A request's reply inbox: not restored on reconnect, and ended by a
         // 4xx status as well as by its last message.
         bool inbox;
+        // Pass JetStream idle heartbeats (status 100, no reply subject) to
+        // the callback instead of dropping them: a kv_mirror() watches them.
+        bool heartbeats;
 
     private:
         volatile int ref_count;             // Reference count for safe callback execution (atomic)
@@ -78,7 +81,7 @@ class Sub {
             const char* subj = NULL, const char* q = NULL, bool inbox = false) :
             cb(cb), received(0), max_wanted(max_wanted),
             timeout_ms(timeout_ms), request_time(NATSUtil::millis()), on_timeout(on_timeout),
-            subject(NULL), queue(NULL), inbox(inbox),
+            subject(NULL), queue(NULL), inbox(inbox), heartbeats(false),
             ref_count(1), marked_for_deletion(false) {
             // Deep copy subject and queue for reconnection restoration
             if (subj != NULL) {

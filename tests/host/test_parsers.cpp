@@ -1,7 +1,7 @@
 /**
  * Host-side unit tests for NATSParsers (typed response parsers)
  *
- * Tests parse_pub_ack and is_error_response
+ * Tests parse_pub_ack, is_error_response and parse_ack_subject
  *
  * Compile: cd tests/host && make test_parsers
  */
@@ -208,6 +208,46 @@ void test_is_error_nested_error_key() {
 
 // ===== Main =====
 
+// ===== parse_ack_subject Tests =====
+
+void test_ack_subject_v1() {
+    TEST("parse_ack_subject: $JS.ACK.<stream>... (9 tokens)");
+    uint64_t sseq = 0, cseq = 0, pending = 9;
+    bool ok = NATSParsers::parse_ack_subject("$JS.ACK.KV_cfg.c1.1.42.7.1765500000000000000.0",
+                                             &sseq, &cseq, &pending);
+    ASSERT(ok, "should parse");
+    ASSERT(sseq == 42, "stream sequence");
+    ASSERT(cseq == 7, "consumer sequence");
+    ASSERT(pending == 0, "pending");
+    PASS();
+}
+
+void test_ack_subject_v2() {
+    TEST("parse_ack_subject: with domain and account (12 tokens)");
+    uint64_t sseq = 0, cseq = 0, pending = 0;
+    bool ok = NATSParsers::parse_ack_subject(
+        "$JS.ACK.hub.ACCHASH.KV_cfg.c1.1.5000000000.3.1765500000000000000.12.tok",
+        &sseq, &cseq, &pending);
+    ASSERT(ok, "should parse");
+    ASSERT(sseq == 5000000000ULL, "stream sequence above 32 bits");
+    ASSERT(cseq == 3, "consumer sequence");
+    ASSERT(pending == 12, "pending");
+    PASS();
+}
+
+void test_ack_subject_bad() {
+    TEST("parse_ack_subject: refuses what is not one");
+    uint64_t v = 0;
+    ASSERT(!NATSParsers::parse_ack_subject(NULL, &v, &v, &v), "NULL");
+    ASSERT(!NATSParsers::parse_ack_subject("", &v, &v, &v), "empty");
+    ASSERT(!NATSParsers::parse_ack_subject("_INBOX.abc", &v, &v, &v), "an inbox");
+    ASSERT(!NATSParsers::parse_ack_subject("$JS.ACK.S.C.1.2.3.4", &v, &v, &v), "8 tokens");
+    ASSERT(!NATSParsers::parse_ack_subject("$JS.ACK.S.C.1.x.3.4.0", &v, &v, &v), "not a number");
+    ASSERT(!NATSParsers::parse_ack_subject("$JS.ACK.S.C.1..3.4.0", &v, &v, &v), "empty token");
+    ASSERT(!NATSParsers::parse_ack_subject("$JS.ACK.S.C.1.2.3.4.0.5", &v, &v, &v), "10 tokens");
+    PASS();
+}
+
 int main() {
     printf("=== NATSParsers Host Tests ===\n\n");
 
@@ -229,6 +269,11 @@ int main() {
     test_is_error_null_input();
     test_is_error_invalid_json();
     test_is_error_nested_error_key();
+
+    printf("\n--- parse_ack_subject ---\n");
+    test_ack_subject_v1();
+    test_ack_subject_v2();
+    test_ack_subject_bad();
 
     printf("\n========================================\n");
     printf("Results: %d passed, %d failed\n", tests_passed, tests_failed);

@@ -1381,6 +1381,90 @@ func TestKeyValue(t *testing.T) {
 	}
 }
 
+// A Key-Value mirror: every key's current entry, a delete marker included,
+// then each change. A delete the device never heard, because the link died
+// with it on the way, arrives after the reconnect. A stopped mirror says
+// nothing more, and one started after a revision gets only what came after.
+func TestKeyValueMirror(t *testing.T) {
+	s, js := startJetStream(t)
+	kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "cfg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(key, value string) {
+		t.Helper()
+		if _, err := kv.Put(key, []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	del := func(key string) {
+		t.Helper()
+		if err := kv.Delete(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("a", "1")
+	put("b", "2")
+	put("c", "3")
+	del("c")
+
+	px := startProxy(t, s)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(px.connectArgs())
+	d.must("kvmirror cfg >")
+
+	// want is the next entry: kv <key> <op> <b64 value or -> <revision>.
+	want := func(key, op, value string) uint64 {
+		t.Helper()
+		e := d.event("kv ", 15*time.Second)
+		f := strings.Fields(e)
+		if len(f) != 5 || f[1] != key || f[2] != op ||
+			(value == "" && f[3] != "-") || (value != "" && unb64(t, f[3]) != value) {
+			t.Fatalf("want %s %s %q, got: %s", key, op, value, e)
+		}
+		rev, err := strconv.ParseUint(f[4], 10, 64)
+		if err != nil {
+			t.Fatalf("revision: %s", e)
+		}
+		return rev
+	}
+	want("a", "PUT", "1")
+	want("b", "PUT", "2")
+	if rev := want("c", "DEL", ""); rev != 4 {
+		t.Fatalf("c's delete marker is revision %d, want 4", rev)
+	}
+	d.event("synced", 10*time.Second)
+
+	put("a", "9")
+	want("a", "PUT", "9")
+	del("b")
+	afterB := want("b", "DEL", "")
+
+	// What the server sends next is held at the proxy, then the link is
+	// reset: the device never gets it.
+	px.hold()
+	del("a")
+	put("d", "4")
+	time.Sleep(500 * time.Millisecond)
+	px.reset()
+	d.event("disconnected", 15*time.Second)
+	d.event("connected", 30*time.Second)
+	want("a", "DEL", "")
+	want("d", "PUT", "4")
+	d.event("synced", 15*time.Second)
+
+	d.must("kvmirrorstop 0")
+	put("e", "5")
+	d.noEvent("kv ", 3*time.Second)
+
+	d.must(fmt.Sprintf("kvmirror cfg > %d", afterB))
+	want("a", "DEL", "")
+	want("d", "PUT", "4")
+	want("e", "PUT", "5")
+	d.event("synced", 10*time.Second)
+}
+
 // Token authentication; a wrong token is refused.
 func TestToken(t *testing.T) {
 	s := startServer(t, func(o *server.Options) { o.Authorization = "s3cret" })

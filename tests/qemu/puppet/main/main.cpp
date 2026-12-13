@@ -40,6 +40,9 @@
 //   kvput <bucket> <key> <b64 value>    -> @ok, then a reply (the ack) or timeout event
 //   kvdel <bucket> <key>                -> @ok, then a reply (the ack) or timeout event
 //   kvwatch <bucket> <key pattern>      -> @ok <sid>, then a msg event per change
+//   kvmirror <bucket> <key pattern> [after revision]
+//                                       -> @ok <id>, then a kv event per entry, synced when caught up
+//   kvmirrorstop <id>
 //   stat                                -> @ok heap_free=<n> sockets=<n>
 //
 // Replies (lines starting with @, everything else is log output):
@@ -52,6 +55,8 @@
 //   @event msg <sid> <subject> <reply or -> <b64 data>
 //   @event reply <b64 data> <b64 headers or ->
 //   @event timeout
+//   @event kv <key> PUT|DEL|PURGE <b64 value> <revision>
+//   @event synced
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -543,6 +548,24 @@ static void cmd_kvwatch(char* args) {
     else out("@ok %d", sid);
 }
 
+static void cmd_kvmirror(char* args) {
+    char* bucket = strtok(args, " ");
+    char* pattern = strtok(NULL, " ");
+    char* after = strtok(NULL, " ");
+    if (nats == NULL || bucket == NULL || pattern == NULL) { out("@err usage"); return; }
+    int id = nats->kv_mirror(bucket, pattern,
+        [](const nats_kv_entry_t& e) {
+            static const char* ops[] = {"PUT", "DEL", "PURGE"};
+            char* v = b64(e.value, e.size);
+            out("@event kv %s %s %s %llu", e.key, ops[e.op], v, (unsigned long long)e.revision);
+            free(v);
+        },
+        []() { out("@event synced"); },
+        after != NULL ? strtoull(after, NULL, 10) : 0);
+    if (id < 0) out("@err kvmirror %s", nats->last_error_string());
+    else out("@ok %d", id);
+}
+
 static void cmd_ack(const char* kind, char* args) {
     char* subject = strtok(args, " ");
     if (nats == NULL || subject == NULL) { out("@err usage"); return; }
@@ -668,6 +691,12 @@ static void handle(char* line) {
     else if (strcmp(line, "kvput") == 0) cmd_kvput(args);
     else if (strcmp(line, "kvdel") == 0) cmd_kvdel(args);
     else if (strcmp(line, "kvwatch") == 0) cmd_kvwatch(args);
+    else if (strcmp(line, "kvmirror") == 0) cmd_kvmirror(args);
+    else if (strcmp(line, "kvmirrorstop") == 0) {
+        if (nats == NULL || args[0] == '\0') { out("@err usage"); return; }
+        nats->kv_mirror_stop(atoi(args));
+        out("@ok");
+    }
     else if (strcmp(line, "metrics") == 0) {
         if (nats == NULL) { out("@err usage"); return; }
         nats_connection_metrics_t m = nats->get_metrics();

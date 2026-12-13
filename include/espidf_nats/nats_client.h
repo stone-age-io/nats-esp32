@@ -29,10 +29,13 @@
 #include <freertos/event_groups.h>
 #include <memory>
 #include <string>
+#include <vector>
 #include "config.h"
 #include "util.h"
 #include "types.h"
 #include "subscription.h"
+#include "headers.h"
+#include "parsers.h"
 #include "nkeys.h"
 #include "transport.h"
 
@@ -249,6 +252,27 @@ class NATS {
 
         char js_api[64] = "$JS.API";     // see set_jetstream_domain()
         char inbox_prefix[64] = NATS_INBOX_PREFIX;  // ends with a dot; see set_inbox_prefix()
+        // A kv_mirror(): an ordered consumer on the bucket's stream, made
+        // again from the last revision it delivered whenever it may have
+        // missed one. Guarded by mutex; callbacks run without it.
+        struct KVMirror {
+            std::string bucket;
+            std::string filter;        // $KV.<bucket>.<key pattern>
+            size_t prefix_len;         // of "$KV.<bucket>."
+            std::function<void(const nats_kv_entry_t&)> on_entry;
+            event_cb on_synced;
+            uint64_t revision;         // the last one delivered, or the caller's start
+            bool replay;               // nothing delivered yet: start from every key's last entry
+            int sid = -1;              // the deliver subject's subscription
+            uint32_t generation = 0;   // bumped at each restart: older deliveries are dropped
+            uint64_t consumer_seq = 0; // the last delivery's sequence in this consumer
+            bool synced = false;       // this consumer has caught up
+            bool stopped = false;
+            unsigned long restart_at = 0;  // millis when to make a consumer; 0: none due
+            unsigned long last_seen = 0;   // millis of the last message or heartbeat
+        };
+        std::vector<KVMirror*> mirrors;
+
         bool awaiting_connect_pong = false;  // CONNECT and PING sent, no PONG yet
         bool has_connected = false;  // once true, each connect is a reconnection
         size_t server_max_payload;        // Max payload size from server INFO (Issue #58, #77)
@@ -577,6 +601,8 @@ class NATS {
                         subs[i] = NULL;
                     }
                 }
+                for (KVMirror* m : mirrors) delete m;
+                mirrors.clear();
 
                 // Clean up pending messages
                 while (!pending_messages.empty()) {
@@ -1825,15 +1851,24 @@ class NATS {
 
                 // JetStream status 100: flow control, which has a reply subject
                 // and wants an empty answer, or an idle heartbeat, which has
-                // none. Neither is a message for the callback.
+                // none. Neither is a message for the callback, except a
+                // heartbeat to a subscription that asked for them.
                 if (e.status == 100 && data_size == 0) {
+                    bool pass = false;
                     if (e.reply[0] != '\0') {
                         ESP_LOGD(tag, "Answering flow control -> %s", e.reply);
                         publish(e.reply, "");
+                    } else {
+                        xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+                        Sub* s = (size_t)sid < subs.size() ? subs[sid] : NULL;
+                        pass = s != NULL && s->heartbeats;
+                        xSemaphoreGiveRecursive(mutex);
                     }
-                    free(full_buf);
-                    free(buf);
-                    return;
+                    if (!pass) {
+                        free(full_buf);
+                        free(buf);
+                        return;
+                    }
                 }
 
                 // Get callback and cache maxed check using reference counting (Issues #1, #7)
@@ -1886,6 +1921,7 @@ class NATS {
                     awaiting_connect_pong = false;
                     connected = true;
                     restore_subscriptions();
+                    restart_mirrors();
                     if (on_connect) on_connect();
                     send_pending_messages();
                 } else {
@@ -3532,6 +3568,74 @@ class NATS {
             return subscribe(subject, message_cb, NULL, 0);
         }
 
+        // Keeps a copy of a bucket's keys in step: on_entry gets every key's
+        // current entry, then each change, deletes and purges included, as
+        // nats.go's WatchAll does. Through reconnects too: after one, and
+        // after a gap or a silent consumer, it carries on from the last
+        // revision it delivered, so a key deleted while the device was
+        // offline still arrives as NATS_KV_DEL. on_synced runs each time it
+        // has caught up: after the first pass over the bucket, and again
+        // after every restart.
+        //
+        // after_revision 0 starts from every key's last entry. Otherwise it
+        // starts after that revision, an entry's revision a previous run
+        // kept, and delivers every change since, including the deletes.
+        //
+        // key_pattern is a subject pattern for the keys: ">" for all. It is an
+        // ephemeral, ordered push consumer on KV_<bucket>, as nats.go makes:
+        // the device's role must allow publishing to
+        // $JS.API.CONSUMER.CREATE.KV_<bucket>.> and to $JS.FC.> (flow
+        // control), and receiving on its inbox prefix. Needs nats-server 2.9.
+        // Works connected or not: it starts on connecting. Callbacks run on
+        // the client task. Returns an id for kv_mirror_stop(), or -1.
+        int kv_mirror(const char* bucket, const char* key_pattern,
+                      std::function<void(const nats_kv_entry_t&)> on_entry,
+                      event_cb on_synced = nullptr, uint64_t after_revision = 0) {
+            if (bucket == NULL || bucket[0] == '\0' || key_pattern == NULL || key_pattern[0] == '\0' ||
+                !on_entry || strpbrk(bucket, ".*> \t\r\n") != NULL) {
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return -1;
+            }
+            KVMirror* m = new KVMirror();
+            if (m == NULL) {
+                last_error_code = NATS_ERR_OUT_OF_MEMORY;
+                return -1;
+            }
+            m->bucket = bucket;
+            m->filter = std::string("$KV.") + bucket + "." + key_pattern;
+            m->prefix_len = strlen("$KV.") + m->bucket.size() + 1;
+            if (!validate_subject_format(m->filter.c_str(), true)) {
+                delete m;
+                last_error_code = NATS_ERR_INVALID_SUBJECT;
+                return -1;
+            }
+            m->on_entry = on_entry;
+            m->on_synced = on_synced;
+            m->revision = after_revision;
+            m->replay = after_revision == 0;
+
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+            if (connected) m->restart_at = NATSUtil::millis() | 1;  // the next turn starts it
+            mirrors.push_back(m);
+            int id = (int)mirrors.size() - 1;
+            xSemaphoreGiveRecursive(mutex);
+            return id;
+        }
+
+        // Ends a kv_mirror(). Its callbacks are not called again.
+        void kv_mirror_stop(int id) {
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+            if (id >= 0 && (size_t)id < mirrors.size() && !mirrors[id]->stopped) {
+                KVMirror* m = mirrors[id];
+                m->stopped = true;
+                m->generation++;
+                m->restart_at = 0;
+                if (m->sid >= 0) unsubscribe(m->sid);
+                m->sid = -1;
+            }
+            xSemaphoreGiveRecursive(mutex);
+        }
+
         nats_connection_metrics_t get_metrics() {
             nats_connection_metrics_t current_metrics = metrics;
             if (connected && metrics.last_connect_time > 0) {
@@ -3661,6 +3765,237 @@ class NATS {
         }
 
     private:
+        // ==================== Key-Value mirrors ====================
+
+        // After a (re)connect, each mirror makes a fresh consumer from the
+        // last revision it delivered: the one it had may have sent what was
+        // never read, or be gone with a restarted server.
+        void restart_mirrors() {
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+            unsigned long now = NATSUtil::millis() | 1;
+            for (KVMirror* m : mirrors) {
+                if (!m->stopped) m->restart_at = now;
+            }
+            xSemaphoreGiveRecursive(mutex);
+        }
+
+        // Starts the restarts that are due, and restarts a consumer that has
+        // gone silent: nothing, not even a heartbeat, for three intervals.
+        void process_mirrors() {
+            if (!connected) return;
+            unsigned long now = NATSUtil::millis();
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+            for (size_t i = 0; i < mirrors.size(); i++) {
+                KVMirror* m = mirrors[i];
+                if (m->stopped) continue;
+                if (m->restart_at != 0) {
+                    if ((long)(now - m->restart_at) >= 0) start_mirror(i);
+                } else if (m->sid >= 0 && now - m->last_seen > 3UL * NATS_KV_MIRROR_HEARTBEAT_MS) {
+                    ESP_LOGW(tag, "KV mirror of %s: consumer silent; restarting after revision %llu",
+                             m->bucket.c_str(), (unsigned long long)m->revision);
+                    start_mirror(i);
+                }
+            }
+            xSemaphoreGiveRecursive(mutex);
+        }
+
+        // Called with mutex held. Restarting from a callback: the next turn
+        // makes the consumer, and the old one's deliveries are dropped now.
+        void restart_mirror_soon(KVMirror* m, unsigned long delay_ms) {
+            m->generation++;
+            m->restart_at = (NATSUtil::millis() + delay_ms) | 1;
+        }
+
+        // Makes the mirror's consumer: a fresh inbox, then a create request.
+        // Called with mutex held.
+        void start_mirror(size_t id) {
+            KVMirror* m = mirrors[id];
+            m->restart_at = 0;
+            m->generation++;
+            m->consumer_seq = 0;
+            m->synced = false;
+            m->last_seen = NATSUtil::millis();
+            if (m->sid >= 0) unsubscribe(m->sid);
+            m->sid = -1;
+            uint32_t gen = m->generation;
+
+            char* inbox = generate_inbox_subject();
+            if (inbox == NULL) {
+                restart_mirror_soon(m, NATS_KV_MIRROR_RETRY_MS);
+                return;
+            }
+            int sid = sub_internal(inbox, [this, id, gen](nats_msg_t e) { mirror_delivery(id, gen, e); },
+                                   NULL, 0, 0, nullptr, false);
+            if (sid < 0) {
+                free(inbox);
+                restart_mirror_soon(m, NATS_KV_MIRROR_RETRY_MS);
+                return;
+            }
+            subs[sid]->heartbeats = true;
+            m->sid = sid;
+
+            // An ordered consumer, as nats.go makes one for a KV watch.
+            char name[23];
+            generate_nuid(name, sizeof(name));
+            std::string stream = "KV_" + m->bucket;
+            cJSON* root = cJSON_CreateObject();
+            cJSON_AddStringToObject(root, "stream_name", stream.c_str());
+            cJSON* c = cJSON_AddObjectToObject(root, "config");
+            cJSON_AddStringToObject(c, "name", name);
+            cJSON_AddStringToObject(c, "deliver_subject", inbox);
+            if (m->replay) {
+                cJSON_AddStringToObject(c, "deliver_policy", "last_per_subject");
+            } else {
+                cJSON_AddStringToObject(c, "deliver_policy", "by_start_sequence");
+                cJSON_AddNumberToObject(c, "opt_start_seq", (double)(m->revision + 1));
+            }
+            cJSON_AddStringToObject(c, "ack_policy", "none");
+            cJSON_AddNumberToObject(c, "max_deliver", 1);
+            cJSON_AddStringToObject(c, "replay_policy", "instant");
+            cJSON_AddStringToObject(c, "filter_subject", m->filter.c_str());
+            cJSON_AddTrueToObject(c, "flow_control");
+            cJSON_AddNumberToObject(c, "idle_heartbeat", NATS_KV_MIRROR_HEARTBEAT_MS * 1e6);
+            cJSON_AddNumberToObject(c, "inactive_threshold", NATS_KV_MIRROR_INACTIVE_MS * 1e6);
+            cJSON_AddTrueToObject(c, "mem_storage");
+            cJSON_AddNumberToObject(c, "num_replicas", 1);
+            char* body = cJSON_PrintUnformatted(root);
+            cJSON_Delete(root);
+            free(inbox);
+            if (body == NULL) {
+                restart_mirror_soon(m, NATS_KV_MIRROR_RETRY_MS);
+                return;
+            }
+
+            char api[256];
+            int n = snprintf(api, sizeof(api), "%s.CONSUMER.CREATE.%s.%s", js_api, stream.c_str(), name);
+            int rid = -1;
+            if (n > 0 && n < (int)sizeof(api)) {
+                rid = request_with_timeout(api, body,
+                    [this, id, gen](nats_msg_t e) { mirror_created(id, gen, e); },
+                    NATS_KV_MIRROR_CREATE_TIMEOUT_MS,
+                    [this, id, gen]() { mirror_failed(id, gen, "no reply to the consumer create"); });
+            }
+            cJSON_free(body);
+            if (rid < 0) restart_mirror_soon(m, NATS_KV_MIRROR_RETRY_MS);
+        }
+
+        // The reply to a consumer create.
+        void mirror_created(size_t id, uint32_t gen, const nats_msg_t& e) {
+            if (e.status == 503) {
+                mirror_failed(id, gen, "no JetStream (503)");
+                return;
+            }
+            int code = 0;
+            const char* desc = NULL;
+            if (NATSParsers::is_error_response(e.data, e.size, &code, &desc)) {
+                char why[160];
+                snprintf(why, sizeof(why), "consumer refused: %d %s", code, desc != NULL ? desc : "");
+                free((void*)desc);
+                mirror_failed(id, gen, why);
+                return;
+            }
+            // Nothing to deliver when it was made: caught up already.
+            bool empty = false;
+            char* json = (char*)malloc(e.size + 1);
+            if (json != NULL) {
+                memcpy(json, e.data, e.size);
+                json[e.size] = '\0';
+                cJSON* root = cJSON_Parse(json);
+                cJSON* p = cJSON_GetObjectItemCaseSensitive(root, "num_pending");
+                empty = cJSON_IsNumber(p) && p->valuedouble == 0;
+                cJSON_Delete(root);
+                free(json);
+            }
+            if (!empty) return;
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+            KVMirror* m = mirrors[id];
+            bool fire = !m->stopped && m->generation == gen && !m->synced;
+            if (fire) m->synced = true;
+            xSemaphoreGiveRecursive(mutex);
+            if (fire && m->on_synced) m->on_synced();
+        }
+
+        void mirror_failed(size_t id, uint32_t gen, const char* why) {
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+            KVMirror* m = mirrors[id];
+            if (!m->stopped && m->generation == gen) {
+                ESP_LOGW(tag, "KV mirror of %s: %s; retrying", m->bucket.c_str(), why);
+                restart_mirror_soon(m, NATS_KV_MIRROR_RETRY_MS);
+            }
+            xSemaphoreGiveRecursive(mutex);
+        }
+
+        // A message on the mirror's deliver subject: an entry, a heartbeat, or
+        // a status. Any sign of a missed delivery restarts the consumer after
+        // the last revision delivered.
+        void mirror_delivery(size_t id, uint32_t gen, const nats_msg_t& e) {
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+            KVMirror* m = mirrors[id];
+            if (m->stopped || m->generation != gen) {
+                xSemaphoreGiveRecursive(mutex);
+                return;
+            }
+            m->last_seen = NATSUtil::millis();
+
+            if (e.status == 100) {
+                // An idle heartbeat. It says what the consumer last sent.
+                char v[128];
+                if (NATSHeaders::get(e.headers, e.header_size, "Nats-Consumer-Stalled", v, sizeof(v))) {
+                    publish(v, "");
+                }
+                if (NATSHeaders::get(e.headers, e.header_size, "Nats-Last-Consumer", v, sizeof(v)) &&
+                    strtoull(v, NULL, 10) != m->consumer_seq) {
+                    ESP_LOGW(tag, "KV mirror of %s: missed a delivery; restarting after revision %llu",
+                             m->bucket.c_str(), (unsigned long long)m->revision);
+                    restart_mirror_soon(m, 0);
+                }
+                xSemaphoreGiveRecursive(mutex);
+                return;
+            }
+            if (e.status != 0) {
+                ESP_LOGW(tag, "KV mirror of %s: status %d; restarting", m->bucket.c_str(), e.status);
+                restart_mirror_soon(m, NATS_KV_MIRROR_RETRY_MS);
+                xSemaphoreGiveRecursive(mutex);
+                return;
+            }
+
+            uint64_t stream_seq, consumer_seq, pending;
+            if (!NATSParsers::parse_ack_subject(e.reply, &stream_seq, &consumer_seq, &pending) ||
+                strlen(e.subject) <= m->prefix_len) {
+                xSemaphoreGiveRecursive(mutex);
+                return;
+            }
+            if (consumer_seq != m->consumer_seq + 1) {
+                ESP_LOGW(tag, "KV mirror of %s: delivery %llu after %llu; restarting after revision %llu",
+                         m->bucket.c_str(), (unsigned long long)consumer_seq,
+                         (unsigned long long)m->consumer_seq, (unsigned long long)m->revision);
+                restart_mirror_soon(m, 0);
+                xSemaphoreGiveRecursive(mutex);
+                return;
+            }
+            m->consumer_seq = consumer_seq;
+            m->revision = stream_seq;
+            m->replay = false;
+            bool sync = pending == 0 && !m->synced;
+            if (sync) m->synced = true;
+            xSemaphoreGiveRecursive(mutex);
+
+            // on_entry and on_synced are set once and the mirror is never
+            // freed while the client lives: safe to call without the mutex.
+            nats_kv_entry_t entry = {e.subject + m->prefix_len, NATS_KV_PUT, e.data, e.size, stream_seq};
+            char op[16];
+            if (NATSHeaders::get(e.headers, e.header_size, "KV-Operation", op, sizeof(op))) {
+                if (strcmp(op, "DEL") == 0) entry.op = NATS_KV_DEL;
+                else if (strcmp(op, "PURGE") == 0) entry.op = NATS_KV_PURGE;
+            }
+            if (entry.op != NATS_KV_PUT) {
+                entry.value = "";
+                entry.size = 0;
+            }
+            m->on_entry(entry);
+            if (sync && m->on_synced) m->on_synced();
+        }
+
         // One turn of the client task: read, request timeouts, PINGs, reconnect.
         void process() {
             if (log_tick_count++ % 1000 == 0) {
@@ -3677,6 +4012,7 @@ class NATS {
                 }
 
                 process_request_timeouts();
+                process_mirrors();
                 if (ping_timer.process())
                     ping();
                 return;
@@ -3691,6 +4027,7 @@ class NATS {
                 }
 
                 process_request_timeouts();
+                process_mirrors();
                 if (ping_timer.process())
                     ping();
             } else if (!connected || (transport != NULL && !transport->is_connected())) {

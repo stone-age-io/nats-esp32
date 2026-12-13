@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- **`kv_mirror()` keeps a copy of a bucket in step**, as nats.go's `WatchAll`
+  does: every key's current entry, delete markers included, then each change,
+  as a `nats_kv_entry_t` (key, `NATS_KV_PUT`/`DEL`/`PURGE`, value, revision).
+  `kv_watch` is a plain subscription and never sees a delete made while the
+  device was offline; a mirror carries on from its last revision after every
+  reconnect, and after a gap or a silent consumer, so it does. `on_synced`
+  says when it has caught up. It can start after a saved revision, to get
+  only the changes since. `kv_mirror_stop()` ends it.
+
 ### Fixed
 
 - **A service's `started` said 1970** on a device whose clock was not set, and

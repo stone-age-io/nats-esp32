@@ -128,6 +128,57 @@ namespace NATSParsers {
         return true;
     }
 
+    /**
+     * Parse the reply subject of a message a JetStream consumer delivered
+     *
+     * $JS.ACK.<stream>.<consumer>.<delivered>.<stream seq>.<consumer seq>.<time>.<pending>
+     * or, from servers that add the domain and account,
+     * $JS.ACK.<domain>.<account>.<stream>.<consumer>.<delivered>.<stream seq>.<consumer seq>.<time>.<pending>.<token>
+     *
+     * @param reply The reply subject
+     * @param stream_seq Output: the message's sequence in the stream
+     * @param consumer_seq Output: its sequence in the consumer's deliveries
+     * @param pending Output: how many messages the consumer has still to deliver
+     * @return true if reply is such a subject
+     */
+    inline bool parse_ack_subject(const char* reply, uint64_t* stream_seq,
+                                  uint64_t* consumer_seq, uint64_t* pending) {
+        if (reply == NULL || strncmp(reply, "$JS.ACK.", 8) != 0) return false;
+        const char* tokens[16];
+        size_t lens[16];
+        int n = 0;
+        const char* p = reply;
+        while (n < 16) {
+            const char* dot = strchr(p, '.');
+            tokens[n] = p;
+            lens[n] = dot != NULL ? (size_t)(dot - p) : strlen(p);
+            n++;
+            if (dot == NULL) break;
+            p = dot + 1;
+        }
+        int first;  // the token of the stream sequence
+        if (n == 9) first = 5;
+        else if (n >= 12 && n < 16) first = 7;
+        else return false;
+
+        uint64_t v[4];  // stream seq, consumer seq, time (unused), pending
+        for (int i = 0; i < 4; i++) {
+            const char* t = tokens[first + i];
+            size_t len = lens[first + i];
+            if (len == 0 || len > 20) return false;
+            uint64_t x = 0;
+            for (size_t j = 0; j < len; j++) {
+                if (t[j] < '0' || t[j] > '9') return false;
+                x = x * 10 + (uint64_t)(t[j] - '0');
+            }
+            v[i] = x;
+        }
+        if (stream_seq != NULL) *stream_seq = v[0];
+        if (consumer_seq != NULL) *consumer_seq = v[1];
+        if (pending != NULL) *pending = v[3];
+        return true;
+    }
+
 } // namespace NATSParsers
 
 #endif // ESPIDF_NATS_PARSERS_H

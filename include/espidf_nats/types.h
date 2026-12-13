@@ -137,6 +137,28 @@ typedef struct {
 } jetstream_fetch_request_t;
 
 /**
+ * What a Key-Value entry is: a value, or the marker a delete or purge left
+ */
+typedef enum {
+    NATS_KV_PUT = 0,                   // The key holds a value
+    NATS_KV_DEL,                       // The key was deleted (kv_delete)
+    NATS_KV_PURGE                      // The key was purged, its history with it
+} nats_kv_op_t;
+
+/**
+ * One Key-Value entry, as kv_mirror() delivers it. Every pointer in it points
+ * into the client's receive buffer, which is freed as soon as the callback
+ * returns: copy what you need to keep.
+ */
+typedef struct {
+    const char* key;                   // The key, without the bucket's prefix
+    nats_kv_op_t op;
+    const char* value;                 // Not NUL-terminated; empty for DEL and PURGE
+    int size;
+    uint64_t revision;                 // The entry's stream sequence: pass it to resume
+} nats_kv_entry_t;
+
+/**
  * NATS authentication method
  */
 typedef enum {

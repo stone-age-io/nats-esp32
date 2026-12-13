@@ -68,6 +68,14 @@
 #define NATS_MAX_SUBSCRIPTIONS 1024     // Max active subscriptions
 #define NATS_SID_REUSE_DELAY 32         // Freed sids waiting before one is reused
 
+// kv_mirror(): the consumer's idle heartbeat (three missed restart it), how
+// long to wait for it to be made, how long before a failed one is tried
+// again, and how long the server keeps one nobody is reading.
+#define NATS_KV_MIRROR_HEARTBEAT_MS 5000UL
+#define NATS_KV_MIRROR_CREATE_TIMEOUT_MS 5000UL
+#define NATS_KV_MIRROR_RETRY_MS 2000UL
+#define NATS_KV_MIRROR_INACTIVE_MS 30000UL
+
 // Protocol constants
 #define NATS_CR_LF "\r\n"
 #define NATS_CTRL_MSG "MSG"
