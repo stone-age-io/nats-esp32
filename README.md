@@ -1012,11 +1012,12 @@ new firmware must call `esp_ota_mark_app_valid_cancel_rollback()` once it knows
 it works, connected to NATS again say, or the next reset goes back to the old
 one.
 
-What to install, and when, is the application's choice. One way: a
-`kv_mirror` of a key such as `fw.<model>` holding the object's name and
-version; when the version differs from `esp_app_get_description()->version`,
-update. The optional `on_info` argument sees the object's info, its
-`metadata` included, before anything is written.
+What to install, and when, is the application's choice. The optional
+`on_info` argument sees the object's info, its `metadata` included, before
+anything is written. [`example/ota`](example/ota) is a whole device: it
+mirrors a KV key that holds the version to run, installs it when it differs
+from its own, marks the new firmware valid once it reconnects, and does not
+install a version again after it was rolled back.
 
 ## Reliability Features
 

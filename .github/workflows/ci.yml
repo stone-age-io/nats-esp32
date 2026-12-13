@@ -31,6 +31,13 @@ jobs:
           . "$IDF_PATH/export.sh" >/dev/null
           idf.py set-target ${{ matrix.target }}
           idf.py build
+      - name: Build the OTA example
+        working-directory: example/ota
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          idf.py set-target ${{ matrix.target }}
+          idf.py build
 
   qemu:
     # Both ESP-IDF lines: 6.0 brings mbedTLS 4, a different TLS stack.
