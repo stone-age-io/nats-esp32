@@ -1,7 +1,7 @@
 /**
  * Host-side unit tests for NATSParsers (typed response parsers)
  *
- * Tests parse_pub_ack, is_error_response and parse_ack_subject
+ * Tests parse_pub_ack, is_error_response, api_err_code and parse_ack_subject
  *
  * Compile: cd tests/host && make test_parsers
  */
@@ -248,6 +248,21 @@ void test_ack_subject_bad() {
     PASS();
 }
 
+// ===== api_err_code Tests =====
+
+void test_api_err_code() {
+    TEST("api_err_code: wrong last sequence, success, junk");
+    const char* refused = R"({"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 5"}})";
+    ASSERT(NATSParsers::api_err_code(refused, strlen(refused)) == NATS_JS_ERR_WRONG_LAST_SEQUENCE, "err_code");
+    const char* ok = R"({"stream":"KV_cfg","seq":6})";
+    ASSERT(NATSParsers::api_err_code(ok, strlen(ok)) == 0, "success is 0");
+    const char* no_err_code = R"({"error":{"code":503}})";
+    ASSERT(NATSParsers::api_err_code(no_err_code, strlen(no_err_code)) == 0, "no err_code is 0");
+    ASSERT(NATSParsers::api_err_code("not json", 8) == 0, "junk is 0");
+    ASSERT(NATSParsers::api_err_code(NULL, 0) == 0, "NULL is 0");
+    PASS();
+}
+
 int main() {
     printf("=== NATSParsers Host Tests ===\n\n");
 
@@ -269,6 +284,9 @@ int main() {
     test_is_error_null_input();
     test_is_error_invalid_json();
     test_is_error_nested_error_key();
+
+    printf("\n--- api_err_code ---\n");
+    test_api_err_code();
 
     printf("\n--- parse_ack_subject ---\n");
     test_ack_subject_v1();

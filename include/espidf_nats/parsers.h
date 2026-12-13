@@ -20,6 +20,11 @@
 #include <esp_log.h>
 #include "types.h"
 
+// api_err_code() of a publish refused by a Nats-Expected-Last-*-Sequence
+// header: kv_create() of a key that has a value, kv_update() of a key someone
+// else wrote since.
+#define NATS_JS_ERR_WRONG_LAST_SEQUENCE 10071
+
 namespace NATSParsers {
 
     static const char* TAG = "nats_parsers";
@@ -126,6 +131,25 @@ namespace NATSParsers {
 
         cJSON_Delete(root);
         return true;
+    }
+
+    /**
+     * The JetStream error code of an API response or publish ack: the
+     * "err_code" in {"error":{"code":400,"err_code":10071,...}}, which names
+     * the error more exactly than "code" does. 0 if it is not an error.
+     */
+    inline int api_err_code(const char* data, int size) {
+        if (data == NULL || size <= 0) return 0;
+        char* json_str = (char*)malloc(size + 1);
+        if (json_str == NULL) return 0;
+        memcpy(json_str, data, size);
+        json_str[size] = '\0';
+        cJSON* root = cJSON_Parse(json_str);
+        free(json_str);
+        cJSON* code = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "error"), "err_code");
+        int v = cJSON_IsNumber(code) ? (int)code->valuedouble : 0;
+        cJSON_Delete(root);
+        return v;
     }
 
     /**

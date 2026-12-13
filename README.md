@@ -614,6 +614,26 @@ nats.jetstream_publish(
 );
 ```
 
+#### Publishing Binary Data with Headers
+
+`jetstream_publish_with_headers` takes any bytes and any headers. The server
+checks the `Nats-Expected-*` headers before it stores the message, and sends
+an error ack if one fails:
+
+```c
+NATSHeaders h;
+h.add("Nats-Msg-Id", "reading-42");
+h.add("Nats-Expected-Stream", "TELEMETRY");   // refused if another stream would take it
+nats.jetstream_publish_with_headers("telemetry.temp", h.c_str(), cbor_buf, cbor_len,
+    [](NATS::msg e) {
+        if (NATSParsers::api_err_code(e.data, e.size) != 0) { /* refused */ }
+    });
+```
+
+The other checks are `Nats-Expected-Last-Sequence`,
+`Nats-Expected-Last-Subject-Sequence` and `Nats-Expected-Last-Msg-Id`.
+`publish_binary_with_headers` does the same for core NATS.
+
 #### Message Acknowledgment
 
 ```c
@@ -627,7 +647,14 @@ nats.subscribe("orders.new", [](NATS::msg e) {
 
     // Or acknowledge with delayed redelivery (5 seconds)
     // nats.jetstream_ack_delay(e.reply, 5000);
+
+    // Or never redeliver it: a message this device can never handle
+    // nats.jetstream_term(e.reply, "unknown format");
 });
+
+// A slow handler: tell the server it is still being worked on, more often
+// than the consumer's AckWait, so it is not redelivered meanwhile.
+nats.jetstream_in_progress(e.reply);
 ```
 
 #### Fetching Messages
@@ -694,6 +721,37 @@ nats.kv_get(
     5000
 );
 ```
+
+Values that may hold any byte, NUL included, go in with `kv_put_binary`:
+
+```c
+nats.kv_put_binary("device-state", "calibration", cal_table, sizeof(cal_table), on_ack);
+```
+
+### Writing Only If No One Else Did
+
+`kv_create` puts a value only if the key has none now: it was never set, or
+was deleted or purged. `kv_update` puts one only if the key's last revision is
+still the one given. Either way, a write that lost the race gets an error ack
+whose `NATSParsers::api_err_code()` is `NATS_JS_ERR_WRONG_LAST_SEQUENCE`, and
+the bucket is unchanged.
+
+```c
+// Claim a key: only one device gets it.
+nats.kv_create("leases", "pump-1", my_id, strlen(my_id),
+    [](NATS::msg e) {
+        if (NATSParsers::api_err_code(e.data, e.size) == NATS_JS_ERR_WRONG_LAST_SEQUENCE) {
+            ESP_LOGI(TAG, "another device holds pump-1");
+        }
+    });
+
+// Change a value read at a revision (from kv_mirror, or the Nats-Sequence
+// header of a kv_get reply), unless someone changed it since.
+nats.kv_update("device-config", "mode", "eco", 3, revision, on_ack);
+```
+
+`kv_create` of a deleted key takes a second round trip, as nats.go's does: a
+`kv_get` to see the delete marker, then a `kv_update` over it.
 
 ### Watching for Changes
 
@@ -769,6 +827,14 @@ nats.kv_delete(
     []() { ESP_LOGW(TAG, "Timeout"); },
     5000
 );
+```
+
+`kv_delete` keeps the key's earlier values in the stream, up to the bucket's
+history. `kv_purge` removes them too, leaving only its own marker: use it for
+a key that is written often and then deleted.
+
+```c
+nats.kv_purge("device-state", "session", on_ack);
 ```
 
 ### KV Store Use Cases for IoT

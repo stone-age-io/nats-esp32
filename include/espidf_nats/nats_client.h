@@ -1139,14 +1139,14 @@ class NATS {
         // one write. As two writes, another task's PUB, a service reply or a
         // PONG could land between the line and its payload, and the server
         // would read the wrong bytes as the payload. HPUB does the same.
-        void send_pub(const char* subject, const char* replyto, const uint8_t* data, size_t len) {
+        bool send_pub(const char* subject, const char* replyto, const uint8_t* data, size_t len) {
             bool has_reply = replyto != NULL && replyto[0] != '\0';
             size_t buf_size = 32 + strlen(subject) + (has_reply ? strlen(replyto) : 0) + len;
             char* buf = (char*)malloc(buf_size);
             if (buf == NULL) {
                 ESP_LOGE(tag, "Failed to allocate PUB buffer");
                 last_error_code = NATS_ERR_OUT_OF_MEMORY;
-                return;
+                return false;
             }
             int offset = has_reply
                 ? snprintf(buf, buf_size, "PUB %s %s %lu\r\n", subject, replyto, (unsigned long)len)
@@ -1157,9 +1157,43 @@ class NATS {
             offset += 2;
             bool ok = send_raw(buf, offset);
             free(buf);
-            if (!ok) return;
+            if (!ok) return false;
             metrics.msgs_sent++;
             metrics.bytes_sent += offset;
+            return true;
+        }
+
+        // HPUB <subject> [reply-to] <header_size> <total_size>\r\n<headers><payload>\r\n,
+        // in one buffer and one send, as send_pub does.
+        bool send_hpub(const char* subject, const char* replyto, const char* headers,
+                       const uint8_t* data, size_t len) {
+            size_t header_len = strlen(headers);
+            size_t total_len = header_len + len;
+            bool has_reply = replyto != NULL && replyto[0] != '\0';
+            size_t buf_size = 64 + strlen(subject) + (has_reply ? strlen(replyto) : 0) + total_len;
+            char* buf = (char*)malloc(buf_size);
+            if (buf == NULL) {
+                ESP_LOGE(tag, "Failed to allocate HPUB buffer");
+                last_error_code = NATS_ERR_OUT_OF_MEMORY;
+                return false;
+            }
+            int offset = has_reply
+                ? snprintf(buf, buf_size, "HPUB %s %s %lu %lu\r\n", subject, replyto,
+                           (unsigned long)header_len, (unsigned long)total_len)
+                : snprintf(buf, buf_size, "HPUB %s %lu %lu\r\n", subject,
+                           (unsigned long)header_len, (unsigned long)total_len);
+            memcpy(buf + offset, headers, header_len);
+            offset += header_len;
+            if (len > 0) memcpy(buf + offset, data, len);
+            offset += len;
+            memcpy(buf + offset, NATS_CR_LF, 2);
+            offset += 2;
+            bool ok = send_raw(buf, offset);
+            free(buf);
+            if (!ok) return false;
+            metrics.msgs_sent++;
+            metrics.bytes_sent += offset;
+            return true;
         }
 
         // Sets *strp on every path: a malloc'd string, "" for empty output
@@ -3202,55 +3236,39 @@ class NATS {
                 buffer_message(subject, msg, replyto, headers);
                 return;
             }
-
-            // HPUB protocol: HPUB <subject> [reply-to] <header_size> <total_size>\r\n<headers><payload>\r\n
-            // Build complete message in a single buffer for atomic send (like nats.c does)
-            // Calculate buffer size needed
-            size_t proto_len = 64 + strlen(subject) + (replyto ? strlen(replyto) : 0);  // Protocol line
-            size_t buf_size = proto_len + header_len + msg_len + 4;  // +4 for CRLFs
-
-            char* buf = (char*)malloc(buf_size);
-            if (buf == NULL) {
-                ESP_LOGE(tag, "Failed to allocate HPUB buffer");
-                last_error_code = NATS_ERR_OUT_OF_MEMORY;
-                return;
-            }
-
-            int offset;
-            if (replyto != NULL && replyto[0] != '\0') {
-                offset = snprintf(buf, buf_size, "HPUB %s %s %lu %lu\r\n",
-                        subject, replyto, (unsigned long)header_len, (unsigned long)total_len);
-            } else {
-                offset = snprintf(buf, buf_size, "HPUB %s %lu %lu\r\n",
-                        subject, (unsigned long)header_len, (unsigned long)total_len);
-            }
-
-            // Append headers (already includes \r\n\r\n terminator)
-            if (headers != NULL && header_len > 0) {
-                memcpy(buf + offset, headers, header_len);
-                offset += header_len;
-            }
-
-            // Append payload
-            if (msg != NULL && msg_len > 0) {
-                memcpy(buf + offset, msg, msg_len);
-                offset += msg_len;
-            }
-
-            // Append final CRLF
-            memcpy(buf + offset, "\r\n", 2);
-            offset += 2;
-
-            // Send entire message atomically
-            bool success = send_raw(buf, offset);
-            free(buf);
-
-            if (!success) {
-                return;
-            }
-            metrics.msgs_sent++;
-            metrics.bytes_sent += offset;
+            if (headers == NULL || headers[0] == '\0') send_pub(subject, replyto, (const uint8_t*)msg, msg_len);
+            else send_hpub(subject, replyto, headers, (const uint8_t*)msg, msg_len);
         }
+
+        // publish_with_headers() for binary data, with headers NULL for none.
+        // Like publish_binary(), it is not buffered while disconnected. False
+        // if it was not sent: last_error_code says why.
+        bool publish_binary_with_headers(const char* subject, const char* headers,
+                                         const void* data, size_t data_len,
+                                         const char* replyto = NULL) {
+            if (!validate_subject_format(subject, false)) {
+                last_error_code = NATS_ERR_INVALID_SUBJECT;
+                return false;
+            }
+            if (!validate_headers_format(headers) || contains_crlf(subject) || contains_crlf(replyto) ||
+                (data == NULL && data_len > 0)) {
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return false;
+            }
+            size_t total_len = (headers == NULL ? 0 : strlen(headers)) + data_len;
+            if (total_len > server_max_payload) {
+                ESP_LOGE(tag, "Message+headers too large: %zu bytes (server max: %zu)", total_len, server_max_payload);
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return false;
+            }
+            if (!connected || broken) {
+                last_error_code = NATS_ERR_NOT_CONNECTED;
+                return false;
+            }
+            if (headers == NULL || headers[0] == '\0') return send_pub(subject, replyto, (const uint8_t*)data, data_len);
+            return send_hpub(subject, replyto, headers, (const uint8_t*)data, data_len);
+        }
+
         void publish_fmt(const char* subject, const char* fmt, ...) {
             va_list args;
             va_start(args, fmt);
@@ -3387,32 +3405,40 @@ class NATS {
         int jetstream_publish(const char* subject, const char* msg, sub_cb ack_cb,
                              timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000,
                              const char* msg_id = NULL) {
+            NATSHeaders headers;
+            if (msg_id != NULL && !headers.add("Nats-Msg-Id", msg_id)) {
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return -1;
+            }
+            return jetstream_publish_with_headers(subject, msg_id != NULL ? headers.c_str() : NULL,
+                                                  msg, msg == NULL ? 0 : strlen(msg),
+                                                  ack_cb, on_timeout, timeout_ms);
+        }
+
+        // jetstream_publish() for binary data and any headers (NULL for none),
+        // built with NATSHeaders. The server checks these before it stores
+        // the message, and answers with an error ack if one fails:
+        //   Nats-Msg-Id                          deduplication
+        //   Nats-Expected-Stream                 the stream that must take it
+        //   Nats-Expected-Last-Sequence          the stream's last sequence
+        //   Nats-Expected-Last-Subject-Sequence  the last sequence on this subject
+        //   Nats-Expected-Last-Msg-Id            the last message's Nats-Msg-Id
+        // Not buffered while disconnected. Returns the ack's subscription id,
+        // or -1 if it was not sent.
+        int jetstream_publish_with_headers(const char* subject, const char* headers,
+                                           const void* data, size_t data_len, sub_cb ack_cb,
+                                           timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
             if (subject == NULL || subject[0] == 0) return -1;
             if (!connected) return -1;
 
             char* inbox = generate_inbox_subject();
             if (inbox == NULL) return -1;
 
-            // Use sub_internal for inbox subscription
             int sid = sub_internal(inbox, ack_cb, NULL, 1, timeout_ms, on_timeout, false);
-            if (sid < 0) {
-                free(inbox);
-                return -1;
+            if (sid >= 0 && !publish_binary_with_headers(subject, headers, data, data_len, inbox)) {
+                unsubscribe(sid);
+                sid = -1;
             }
-
-            if (msg_id != NULL) {
-                NATSHeaders headers;
-                if (!headers.add("Nats-Msg-Id", msg_id)) {
-                    last_error_code = NATS_ERR_INVALID_ARG;
-                    unsubscribe(sid);
-                    free(inbox);
-                    return -1;
-                }
-                publish_with_headers(subject, headers.c_str(), msg, inbox);
-            } else {
-                publish(subject, msg, inbox);
-            }
-
             free(inbox);
             return sid;
         }
@@ -3429,6 +3455,28 @@ class NATS {
             if (reply_subject == NULL || reply_subject[0] == 0) return;
             if (!connected) return;
             publish(reply_subject, "-NAK");
+        }
+
+        // Never redeliver this message: for one the device can never handle.
+        // reason, if given, shows in the server's advisory.
+        void jetstream_term(const char* reply_subject, const char* reason = NULL) {
+            if (reply_subject == NULL || reply_subject[0] == 0) return;
+            if (!connected) return;
+            if (reason == NULL || reason[0] == '\0') {
+                publish(reply_subject, "+TERM");
+                return;
+            }
+            std::string msg = std::string("+TERM ") + reason;
+            publish(reply_subject, msg.c_str());
+        }
+
+        // Still working on it: restarts the consumer's AckWait, so a slow
+        // handler can keep a message without it being redelivered. Send it
+        // more often than AckWait, then ack as usual.
+        void jetstream_in_progress(const char* reply_subject) {
+            if (reply_subject == NULL || reply_subject[0] == 0) return;
+            if (!connected) return;
+            publish(reply_subject, "+WPI");
         }
 
         // Negative acknowledge, redelivered no sooner than delay_ms from now
@@ -3517,41 +3565,92 @@ class NATS {
         // Put a key-value pair into KV bucket
         int kv_put(const char* bucket, const char* key, const char* value,
                   sub_cb ack_cb, timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
-            if (bucket == NULL || key == NULL) return -1;
-            if (!connected) return -1;
+            return kv_write(bucket, key, NULL, value, value == NULL ? 0 : strlen(value),
+                            ack_cb, on_timeout, timeout_ms);
+        }
 
-            // Publish to subject $KV.<bucket>.<key>
-            char subject[256];
-            snprintf(subject, sizeof(subject), "$KV.%s.%s", bucket, key);
+        // kv_put() for a value that may hold any bytes, NUL included.
+        int kv_put_binary(const char* bucket, const char* key, const void* value, size_t len,
+                          sub_cb ack_cb, timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
+            return kv_write(bucket, key, NULL, value, len, ack_cb, on_timeout, timeout_ms);
+        }
 
-            return jetstream_publish(subject, value, ack_cb, on_timeout, timeout_ms, NULL);
+        // Puts the value only if the key has no value now: it was never set,
+        // or was deleted or purged. Otherwise ack_cb gets an error ack whose
+        // NATSParsers::api_err_code() is NATS_JS_ERR_WRONG_LAST_SEQUENCE.
+        // For a deleted key it takes a second round trip, as nats.go does:
+        // a kv_get to see the delete marker, then a kv_update over it. If
+        // that second step cannot be sent, on_timeout runs.
+        int kv_create(const char* bucket, const char* key, const void* value, size_t len,
+                      sub_cb ack_cb, timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
+            if (bucket == NULL || key == NULL || (value == NULL && len > 0)) return -1;
+            NATSHeaders h;
+            h.add("Nats-Expected-Last-Subject-Sequence", "0");
+            std::string b(bucket), k(key), v(value != NULL ? std::string((const char*)value, len) : std::string());
+            return kv_write(bucket, key, h.c_str(), value, len,
+                [this, b, k, v, ack_cb, on_timeout, timeout_ms](nats_msg_t m) {
+                    if (m.status != 0 || NATSParsers::api_err_code(m.data, m.size) != NATS_JS_ERR_WRONG_LAST_SEQUENCE) {
+                        if (ack_cb) ack_cb(m);
+                        return;
+                    }
+                    // The key has an entry. If it is a delete or purge
+                    // marker, the key is free: write over that revision.
+                    std::string subject(m.subject), refusal(m.data, m.size);
+                    int sid = m.sid;
+                    int got = kv_get(b.c_str(), k.c_str(),
+                        [this, b, k, v, ack_cb, on_timeout, timeout_ms, subject, refusal, sid](nats_msg_t g) {
+                            char op[16], seq[24];
+                            if (g.status == 0 &&
+                                NATSHeaders::get(g.headers, g.header_size, "KV-Operation", op, sizeof(op)) &&
+                                (strcmp(op, "DEL") == 0 || strcmp(op, "PURGE") == 0) &&
+                                NATSHeaders::get(g.headers, g.header_size, "Nats-Sequence", seq, sizeof(seq))) {
+                                if (kv_update(b.c_str(), k.c_str(), v.data(), v.size(), strtoull(seq, NULL, 10),
+                                              ack_cb, on_timeout, timeout_ms) < 0 && on_timeout) {
+                                    on_timeout();
+                                }
+                                return;
+                            }
+                            // It holds a value: the create's own refusal.
+                            nats_msg_t e = {subject.c_str(), sid, "", NULL, 0, refusal.data(), (int)refusal.size(), 0};
+                            if (ack_cb) ack_cb(e);
+                        },
+                        on_timeout, timeout_ms);
+                    if (got < 0 && on_timeout) on_timeout();
+                },
+                on_timeout, timeout_ms);
+        }
+
+        // Puts the value only if the key's last revision is still `revision`
+        // (an entry's revision from kv_mirror, or the Nats-Sequence header of
+        // a kv_get reply): no one else wrote it in between. Otherwise ack_cb
+        // gets an error ack whose NATSParsers::api_err_code() is
+        // NATS_JS_ERR_WRONG_LAST_SEQUENCE.
+        int kv_update(const char* bucket, const char* key, const void* value, size_t len, uint64_t revision,
+                      sub_cb ack_cb, timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
+            char rev[24];
+            snprintf(rev, sizeof(rev), "%llu", (unsigned long long)revision);
+            NATSHeaders h;
+            h.add("Nats-Expected-Last-Subject-Sequence", rev);
+            return kv_write(bucket, key, h.c_str(), value, len, ack_cb, on_timeout, timeout_ms);
         }
 
         // Delete a key from KV bucket (soft delete with tombstone)
         int kv_delete(const char* bucket, const char* key, sub_cb ack_cb,
                      timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
-            if (bucket == NULL || key == NULL) return -1;
-            if (!connected) return -1;
+            NATSHeaders h;
+            h.add("KV-Operation", "DEL");
+            return kv_write(bucket, key, h.c_str(), NULL, 0, ack_cb, on_timeout, timeout_ms);
+        }
 
-            // Publish with special headers indicating delete
-            char subject[256];
-            snprintf(subject, sizeof(subject), "$KV.%s.%s", bucket, key);
-
-            NATSHeaders headers;
-            headers.add("KV-Operation", "DEL");
-
-            char* inbox = generate_inbox_subject();
-            if (inbox == NULL) return -1;
-
-            int sid = sub_internal(inbox, ack_cb, NULL, 1, timeout_ms, on_timeout, false);
-            if (sid < 0) {
-                free(inbox);
-                return -1;
-            }
-
-            publish_with_headers(subject, headers.c_str(), "", inbox);
-            free(inbox);
-            return sid;
+        // Deletes a key and its history: the stream keeps only the purge
+        // marker. kv_delete keeps every earlier value, so a key that is
+        // written often and then deleted should be purged instead.
+        int kv_purge(const char* bucket, const char* key, sub_cb ack_cb,
+                     timeout_cb on_timeout = nullptr, unsigned long timeout_ms = 5000) {
+            NATSHeaders h;
+            h.add("KV-Operation", "PURGE");
+            h.add("Nats-Rollup", "sub");
+            return kv_write(bucket, key, h.c_str(), NULL, 0, ack_cb, on_timeout, timeout_ms);
         }
 
         // A plain subscription to $KV.<bucket>.<key_pattern>: it sees new writes
@@ -3749,6 +3848,21 @@ class NATS {
         // Calls the timeout callback of each request that has waited too long,
         // then drops its subscription. The callback is copied out under the
         // mutex and called without it, because it may itself use the client.
+        // A JetStream publish to $KV.<bucket>.<key>, which every KV write is.
+        int kv_write(const char* bucket, const char* key, const char* headers,
+                     const void* value, size_t len,
+                     sub_cb ack_cb, timeout_cb on_timeout, unsigned long timeout_ms) {
+            if (bucket == NULL || key == NULL) return -1;
+            if (!connected) return -1;
+            char subject[256];
+            int n = snprintf(subject, sizeof(subject), "$KV.%s.%s", bucket, key);
+            if (n < 0 || n >= (int)sizeof(subject)) {
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return -1;
+            }
+            return jetstream_publish_with_headers(subject, headers, value, len, ack_cb, on_timeout, timeout_ms);
+        }
+
         void process_request_timeouts() {
             for (size_t i = 0; i < subs.size(); i++) {
                 timeout_cb cb;

@@ -1534,3 +1534,162 @@ func TestTLS12(t *testing.T) {
 		t.Fatalf("connections: %+v, %v", cz, err)
 	}
 }
+
+// jsErrCode is the err_code of a JetStream error ack, from a reply event, or
+// 0 if the reply is not an error.
+func jsErrCode(t *testing.T, e string) int {
+	t.Helper()
+	var r struct {
+		Error *struct {
+			ErrCode int `json:"err_code"`
+		} `json:"error"`
+	}
+	f := strings.Fields(e)
+	if len(f) < 2 || json.Unmarshal([]byte(unb64(t, f[1])), &r) != nil {
+		t.Fatalf("not a JetStream reply: %s", e)
+	}
+	if r.Error == nil {
+		return 0
+	}
+	return r.Error.ErrCode
+}
+
+// JetStream publish of binary data with a header the server checks: a
+// wrong Nats-Expected-Stream is refused.
+func TestJetStreamPublishHeaders(t *testing.T) {
+	s, js := startJetStream(t)
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "EVENTS", Subjects: []string{"events.>"}, Storage: nats.MemoryStorage}); err != nil {
+		t.Fatal(err)
+	}
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+
+	d.must("jshpub events.a Nats-Expected-Stream " + b64("EVENTS") + " " + b64("x\x00y"))
+	if a := jsAck(t, d.event("reply ", 10*time.Second)); a.Seq != 1 {
+		t.Fatalf("publish: %+v", a)
+	}
+	if m, err := js.GetMsg("EVENTS", 1); err != nil || string(m.Data) != "x\x00y" {
+		t.Fatalf("stored: %v, %v", m, err)
+	}
+	d.must("jshpub events.a Nats-Expected-Stream " + b64("OTHER") + " " + b64("z"))
+	if c := jsErrCode(t, d.event("reply ", 10*time.Second)); c == 0 {
+		t.Fatal("a publish expecting another stream was stored")
+	}
+}
+
+// Term drops a message for good; in-progress keeps one past its AckWait.
+// Neither comes back.
+func TestJetStreamTermAndInProgress(t *testing.T) {
+	s, js := startJetStream(t)
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "WORK", Subjects: []string{"work.>"}, Storage: nats.MemoryStorage}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []string{"one", "two"} {
+		if _, err := js.Publish("work."+m, []byte(m)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := js.AddConsumer("WORK", &nats.ConsumerConfig{Durable: "dev", AckPolicy: nats.AckExplicitPolicy, AckWait: 3 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+
+	d.must("fetch WORK dev 2 5000")
+	var acks []string
+	for range 2 {
+		f := strings.Fields(d.event("msg ", 10*time.Second))
+		if len(f) < 5 || f[3] == "-" {
+			t.Fatalf("fetched message without an ack subject: %v", f)
+		}
+		acks = append(acks, f[3])
+	}
+	d.must("term " + acks[0])
+	// Hold the second for almost twice its AckWait.
+	for range 8 {
+		d.must("wpi " + acks[1])
+		time.Sleep(700 * time.Millisecond)
+	}
+	d.must("fetch WORK dev 1 1000")
+	if e := d.event("", 10*time.Second); !strings.HasPrefix(e, "timeout") && !strings.HasSuffix(e, " - -") {
+		t.Fatalf("redelivered: %s", e)
+	}
+	d.must("ack " + acks[1])
+	d.must("flush")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ci, err := js.ConsumerInfo("WORK", "dev")
+		if err == nil && ci.NumAckPending == 0 && ci.NumPending == 0 && ci.NumRedelivered == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("consumer: %+v, %v", ci, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Key-Value writes that check the key's revision first, purge, and a binary
+// value.
+func TestKeyValueCreateUpdatePurge(t *testing.T) {
+	s, js := startJetStream(t)
+	kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "cfg", History: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+	value := func(key, want string) {
+		t.Helper()
+		if e, err := kv.Get(key); err != nil || string(e.Value()) != want {
+			t.Fatalf("%s: %v, %v; want %q", key, e, err, want)
+		}
+	}
+
+	// Create takes a key nobody holds, and only that.
+	d.must("kvcreate cfg owner " + b64("dev1"))
+	first := jsAck(t, d.event("reply ", 10*time.Second))
+	d.must("kvcreate cfg owner " + b64("dev2"))
+	if c := jsErrCode(t, d.event("reply ", 10*time.Second)); c != 10071 {
+		t.Fatalf("create of a held key: err_code %d", c)
+	}
+	value("owner", "dev1")
+
+	// Update needs the key's last revision.
+	d.must(fmt.Sprintf("kvupdate cfg owner %s %d", b64("dev3"), first.Seq+100))
+	if c := jsErrCode(t, d.event("reply ", 10*time.Second)); c != 10071 {
+		t.Fatalf("update at a wrong revision: err_code %d", c)
+	}
+	d.must(fmt.Sprintf("kvupdate cfg owner %s %d", b64("dev3"), first.Seq))
+	jsAck(t, d.event("reply ", 10*time.Second))
+	value("owner", "dev3")
+
+	// A deleted key is free to create again.
+	if err := kv.Delete("owner"); err != nil {
+		t.Fatal(err)
+	}
+	d.must("kvcreate cfg owner " + b64("dev4"))
+	jsAck(t, d.event("reply ", 10*time.Second))
+	value("owner", "dev4")
+
+	// Purge leaves only its own marker of the key's history.
+	for _, v := range []string{"a", "b", "c"} {
+		if _, err := kv.Put("log", []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.must("kvpurge cfg log")
+	jsAck(t, d.event("reply ", 10*time.Second))
+	if h, err := kv.History("log"); err != nil || len(h) != 1 || h[0].Operation() != nats.KeyValuePurge {
+		t.Fatalf("history after purge: %v, %v", h, err)
+	}
+
+	// A binary value keeps its NUL.
+	d.must("kvputbin cfg blob " + b64("a\x00b"))
+	jsAck(t, d.event("reply ", 10*time.Second))
+	value("blob", "a\x00b")
+}

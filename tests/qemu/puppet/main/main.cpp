@@ -37,8 +37,16 @@
 //                                       -> @ok, then a msg event each (idle heartbeats every hb ms)
 //   ack|nak <ack subject>               (a fetched message's reply subject)
 //   nakdelay <ack subject> <ms>
+//   term|wpi <ack subject>
 //   kvput <bucket> <key> <b64 value>    -> @ok, then a reply (the ack) or timeout event
+//   jshpub <subject> <header name> <b64 header value> <b64 data>
+//                                       binary, with one header -> @ok, then a reply or timeout event
 //   kvdel <bucket> <key>                -> @ok, then a reply (the ack) or timeout event
+//   kvputbin <bucket> <key> <b64 value> kv_put_binary -> @ok, then a reply or timeout event
+//   kvcreate <bucket> <key> <b64 value> -> @ok, then a reply or timeout event
+//   kvupdate <bucket> <key> <b64 value> <revision>
+//                                       -> @ok, then a reply or timeout event
+//   kvpurge <bucket> <key>              -> @ok, then a reply or timeout event
 //   kvwatch <bucket> <key pattern>      -> @ok <sid>, then a msg event per change
 //   kvmirror <bucket> <key pattern> [after revision]
 //                                       -> @ok <id>, then a kv event per entry, synced when caught up
@@ -139,8 +147,9 @@ static char* b64(const char* data, size_t n) {
 }
 
 // Decoded base64 as a NUL-terminated string (PEM parsers need the NUL), or
-// NULL if it does not decode. Caller frees.
-static char* unb64(const char* in) {
+// NULL if it does not decode. *len, if given, gets the decoded length, which
+// may hold NULs. Caller frees.
+static char* unb64(const char* in, size_t* len = NULL) {
     size_t olen = 0;
     size_t inlen = strlen(in);
     mbedtls_base64_decode(NULL, 0, &olen, (const unsigned char*)in, inlen);
@@ -150,6 +159,7 @@ static char* unb64(const char* in) {
         return NULL;
     }
     buf[olen] = '\0';
+    if (len != NULL) *len = olen;
     return buf;
 }
 
@@ -539,6 +549,53 @@ static void cmd_kvdel(char* args) {
     else out("@ok");
 }
 
+static void cmd_jshpub(char* args) {
+    char* subject = strtok(args, " ");
+    char* name = strtok(NULL, " ");
+    char* value64 = strtok(NULL, " ");
+    char* data64 = strtok(NULL, " ");
+    if (nats == NULL || subject == NULL || name == NULL || value64 == NULL || data64 == NULL) { out("@err usage"); return; }
+    size_t len = 0;
+    char* value = unb64(value64);
+    char* data = unb64(data64, &len);
+    NATSHeaders h;
+    bool ok = value != NULL && data != NULL && h.add(name, value);
+    int sid = ok ? nats->jetstream_publish_with_headers(subject, h.c_str(), data, len, on_reply, on_timeout, 5000) : -1;
+    free(value);
+    free(data);
+    if (!ok) out("@err header");
+    else if (sid < 0) out("@err jshpub %s", nats->last_error_string());
+    else out("@ok");
+}
+
+// kvputbin, kvcreate and kvupdate: a binary value, and for kvupdate a revision.
+static void cmd_kvwrite(const char* kind, char* args) {
+    char* bucket = strtok(args, " ");
+    char* key = strtok(NULL, " ");
+    char* value64 = strtok(NULL, " ");
+    char* rev = strtok(NULL, " ");
+    if (nats == NULL || bucket == NULL || key == NULL || value64 == NULL ||
+        (strcmp(kind, "kvupdate") == 0 && rev == NULL)) { out("@err usage"); return; }
+    size_t len = 0;
+    char* value = unb64(value64, &len);
+    if (value == NULL) { out("@err base64"); return; }
+    int sid;
+    if (strcmp(kind, "kvputbin") == 0) sid = nats->kv_put_binary(bucket, key, value, len, on_reply, on_timeout, 5000);
+    else if (strcmp(kind, "kvcreate") == 0) sid = nats->kv_create(bucket, key, value, len, on_reply, on_timeout, 5000);
+    else sid = nats->kv_update(bucket, key, value, len, strtoull(rev, NULL, 10), on_reply, on_timeout, 5000);
+    free(value);
+    if (sid < 0) out("@err %s %s", kind, nats->last_error_string());
+    else out("@ok");
+}
+
+static void cmd_kvpurge(char* args) {
+    char* bucket = strtok(args, " ");
+    char* key = strtok(NULL, " ");
+    if (nats == NULL || bucket == NULL || key == NULL) { out("@err usage"); return; }
+    if (nats->kv_purge(bucket, key, on_reply, on_timeout, 5000) < 0) out("@err kvpurge %s", nats->last_error_string());
+    else out("@ok");
+}
+
 static void cmd_kvwatch(char* args) {
     char* bucket = strtok(args, " ");
     char* pattern = strtok(NULL, " ");
@@ -571,6 +628,8 @@ static void cmd_ack(const char* kind, char* args) {
     if (nats == NULL || subject == NULL) { out("@err usage"); return; }
     if (strcmp(kind, "ack") == 0) nats->jetstream_ack(subject);
     else if (strcmp(kind, "nak") == 0) nats->jetstream_nak(subject);
+    else if (strcmp(kind, "term") == 0) nats->jetstream_term(subject, "puppet");
+    else if (strcmp(kind, "wpi") == 0) nats->jetstream_in_progress(subject);
     else {
         char* ms = strtok(NULL, " ");
         if (ms == NULL) { out("@err usage"); return; }
@@ -687,8 +746,12 @@ static void handle(char* line) {
     else if (strcmp(line, "subreq") == 0) cmd_subreq(args);
     else if (strcmp(line, "jspub") == 0) cmd_jspub(args);
     else if (strcmp(line, "fetch") == 0) cmd_fetch(args);
-    else if (strcmp(line, "ack") == 0 || strcmp(line, "nak") == 0 || strcmp(line, "nakdelay") == 0) cmd_ack(line, args);
+    else if (strcmp(line, "jshpub") == 0) cmd_jshpub(args);
+    else if (strcmp(line, "ack") == 0 || strcmp(line, "nak") == 0 || strcmp(line, "nakdelay") == 0 ||
+             strcmp(line, "term") == 0 || strcmp(line, "wpi") == 0) cmd_ack(line, args);
     else if (strcmp(line, "kvput") == 0) cmd_kvput(args);
+    else if (strcmp(line, "kvputbin") == 0 || strcmp(line, "kvcreate") == 0 || strcmp(line, "kvupdate") == 0) cmd_kvwrite(line, args);
+    else if (strcmp(line, "kvpurge") == 0) cmd_kvpurge(args);
     else if (strcmp(line, "kvdel") == 0) cmd_kvdel(args);
     else if (strcmp(line, "kvwatch") == 0) cmd_kvwatch(args);
     else if (strcmp(line, "kvmirror") == 0) cmd_kvmirror(args);

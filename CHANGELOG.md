@@ -4,6 +4,22 @@
 
 ### Added
 
+- **`kv_create()` and `kv_update()` write only if no one else did.**
+  `kv_create` puts a value only if the key has none (never set, deleted or
+  purged); `kv_update` only if the key's last revision is the one given. A
+  write that lost the race gets an error ack whose
+  `NATSParsers::api_err_code()` is `NATS_JS_ERR_WRONG_LAST_SEQUENCE`.
+- **`kv_purge()`** deletes a key and its history, which `kv_delete` keeps.
+- **`kv_put_binary()`**, for values that may hold NUL bytes. `kv_put` stops at
+  the first one.
+- **`jetstream_publish_with_headers()`**: binary data and any headers, such as
+  the `Nats-Expected-*` checks the server makes before it stores a message.
+  **`publish_binary_with_headers()`** is the same for core NATS.
+- **`jetstream_term()`** (never redeliver) and **`jetstream_in_progress()`**
+  (restart the AckWait of a message still being worked on).
+- **`NATSParsers::api_err_code()`**: the `err_code` of a JetStream error, which
+  names it more exactly than `code`.
+
 - **`kv_mirror()` keeps a copy of a bucket in step**, as nats.go's `WatchAll`
   does: every key's current entry, delete markers included, then each change,
   as a `nats_kv_entry_t` (key, `NATS_KV_PUT`/`DEL`/`PURGE`, value, revision).
