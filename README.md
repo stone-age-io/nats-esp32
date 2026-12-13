@@ -688,6 +688,40 @@ nats.jetstream_fetch(
 
 A fetch ends at its last message, at a status message (404 when `no_wait` finds nothing, 408 when `expires` runs out), or at the timeout, whichever comes first. Then its subscription is freed, so polling with a fetch in a loop is fine. Idle heartbeats are not passed to the callback.
 
+### Ordered Consumers
+
+`ordered_consume` reads a stream in order, as nats.go's ordered consumer does:
+every message once, with its stream sequence, and `on_synced` each time it has
+caught up. Nothing is missed or repeated across reconnects: after one, or a
+gap in the deliveries, or a pull gone silent, it makes a new consumer starting
+after the last sequence it delivered.
+
+```c
+int id = nats.ordered_consume("COMMANDS", "commands.dev-42.>", NATS_DELIVER_NEW,
+    [](const nats_msg_t& m, uint64_t seq) {
+        run_command(m.subject, m.data, m.size);   // m.data is not NUL-terminated
+        saved_seq = seq;                          // optional: to resume after a reboot
+    },
+    []() { ESP_LOGI(TAG, "caught up"); });
+
+// After a reboot, everything after a saved sequence:
+nats.ordered_consume("COMMANDS", "commands.dev-42.>", NATS_DELIVER_ALL, on_msg, on_synced, saved_seq);
+
+nats.ordered_consume_stop(id);
+```
+
+Where it starts: `NATS_DELIVER_ALL`, `NATS_DELIVER_LAST`, `NATS_DELIVER_NEW`
+or `NATS_DELIVER_LAST_PER_SUBJECT`, unless a sequence to start after is given.
+The filter is a subject pattern, or `NULL` for the whole stream.
+
+It is an ephemeral pull consumer with no acks, kept in memory, which the
+server removes two minutes after the device stops pulling. It pulls
+`NATS_ORDERED_BATCH` messages at a time, and pulls again when half have come,
+so the device never has more than that on its way. The device's role must
+allow publishing to `$JS.API.CONSUMER.CREATE.<stream>.>` and
+`$JS.API.CONSUMER.MSG.NEXT.<stream>.>`, and receiving on its inbox prefix. The
+timings are in `config.h` (`NATS_ORDERED_*`).
+
 ## Key-Value Store
 
 Key-value storage built on JetStream for device configuration and state. The bucket must already exist.
@@ -805,11 +839,11 @@ nats.kv_mirror("device-config", ">", on_entry, on_synced, saved_revision);
 nats.kv_mirror_stop(id);
 ```
 
-It is an ephemeral, ordered push consumer on `KV_<bucket>`, with flow control
-and an idle heartbeat; a gap in its deliveries, or a consumer gone silent,
-restarts it after the last revision delivered. The device's role must allow
-publishing to `$JS.API.CONSUMER.CREATE.KV_<bucket>.>` and `$JS.FC.>`, and
-receiving on its inbox prefix. It needs nats-server 2.9 or later. A delete is
+It is an [ordered consumer](#ordered-consumers) of the stream `KV_<bucket>`,
+so the device's role must allow publishing to
+`$JS.API.CONSUMER.CREATE.KV_<bucket>.>` and
+`$JS.API.CONSUMER.MSG.NEXT.KV_<bucket>.>`, and receiving on its inbox prefix.
+It needs nats-server 2.9 or later. A delete is
 seen only while the bucket keeps its delete marker: do not give a mirrored
 bucket a marker TTL or max age, or purge its deletes, if a device may be
 offline across it.

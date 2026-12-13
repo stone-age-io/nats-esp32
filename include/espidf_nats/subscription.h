@@ -55,11 +55,12 @@ class Sub {
         timeout_cb on_timeout;              // Timeout callback
         char* subject;                      // Subject (owned)
         char* queue;                        // Queue group for reconnection restoration (owned, nullable)
-        // A request's reply inbox: not restored on reconnect, and ended by a
-        // 4xx status as well as by its last message.
+        // A request's reply inbox: ended by a 4xx status as well as by its
+        // last message.
         bool inbox;
         // Pass JetStream idle heartbeats (status 100, no reply subject) to
-        // the callback instead of dropping them: a kv_mirror() watches them.
+        // the callback instead of dropping them: an ordered_consume() watches
+        // them.
         bool heartbeats;
 
     private:

@@ -137,6 +137,16 @@ typedef struct {
 } jetstream_fetch_request_t;
 
 /**
+ * Where ordered_consume() starts, when it is not given a sequence to start after
+ */
+typedef enum {
+    NATS_DELIVER_ALL = 0,              // The first message in the stream
+    NATS_DELIVER_LAST,                 // The last message in the stream
+    NATS_DELIVER_NEW,                  // Only messages stored from now on
+    NATS_DELIVER_LAST_PER_SUBJECT      // The last message on each subject
+} nats_deliver_policy_t;
+
+/**
  * What a Key-Value entry is: a value, or the marker a delete or purge left
  */
 typedef enum {

@@ -20,14 +20,20 @@
 - **`NATSParsers::api_err_code()`**: the `err_code` of a JetStream error, which
   names it more exactly than `code`.
 
+- **`ordered_consume()` reads a stream in order**, as nats.go's ordered
+  consumer does: each message once, with its stream sequence, across
+  reconnects, gaps and silent pulls, by making a new consumer after the last
+  sequence delivered. It is a pull consumer, as nats.go's is, so the device
+  says how many messages it takes at a time. It starts at all, the last, new
+  messages, the last per subject, or after a saved sequence.
+  `ordered_consume_stop()` ends it.
 - **`kv_mirror()` keeps a copy of a bucket in step**, as nats.go's `WatchAll`
   does: every key's current entry, delete markers included, then each change,
   as a `nats_kv_entry_t` (key, `NATS_KV_PUT`/`DEL`/`PURGE`, value, revision).
   `kv_watch` is a plain subscription and never sees a delete made while the
-  device was offline; a mirror carries on from its last revision after every
-  reconnect, and after a gap or a silent consumer, so it does. `on_synced`
-  says when it has caught up. It can start after a saved revision, to get
-  only the changes since. `kv_mirror_stop()` ends it.
+  device was offline; a mirror is an ordered consumer of the bucket's stream,
+  so it does. `on_synced` says when it has caught up. It can start after a
+  saved revision, to get only the changes since. `kv_mirror_stop()` ends it.
 
 ### Fixed
 

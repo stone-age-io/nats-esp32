@@ -1693,3 +1693,70 @@ func TestKeyValueCreateUpdatePurge(t *testing.T) {
 	jsAck(t, d.event("reply ", 10*time.Second))
 	value("blob", "a\x00b")
 }
+
+// An ordered consumer reads a stream in order, across several pulls and past
+// one that expired. One that starts at new messages still gets those stored
+// while its link was down. One can start after a sequence a previous run kept.
+func TestOrderedConsume(t *testing.T) {
+	s, js := startJetStream(t)
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "EVENTS", Subjects: []string{"events.>"}, Storage: nats.MemoryStorage}); err != nil {
+		t.Fatal(err)
+	}
+	pub := func(subject, data string) {
+		t.Helper()
+		if _, err := js.Publish(subject, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// More than two pulls' worth (NATS_ORDERED_BATCH is 64).
+	for i := 1; i <= 150; i++ {
+		pub(fmt.Sprintf("events.%d", i%3), fmt.Sprintf("m%d", i))
+	}
+
+	px := startProxy(t, s)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(px.connectArgs())
+
+	// want is the next message: omsg <subject> <seq> <b64 data>.
+	want := func(seq int, data string) {
+		t.Helper()
+		e := d.event("omsg ", 15*time.Second)
+		if f := strings.Fields(e); len(f) != 4 || f[2] != strconv.Itoa(seq) || unb64(t, f[3]) != data {
+			t.Fatalf("want %d %q, got: %s", seq, data, e)
+		}
+	}
+	d.must("oconsume EVENTS - all")
+	for i := 1; i <= 150; i++ {
+		want(i, fmt.Sprintf("m%d", i))
+	}
+	d.event("synced", 10*time.Second)
+
+	// Idle past a pull's expiry (5 s in the puppet): the next pull gets it.
+	time.Sleep(7 * time.Second)
+	pub("events.x", "late")
+	want(151, "late")
+	d.must("oconsumestop 0")
+	pub("events.x", "unseen")
+	d.noEvent("omsg ", 2*time.Second)
+
+	// New messages only, on one subject.
+	d.must("oconsume EVENTS events.1 new")
+	d.event("synced", 10*time.Second)
+	pub("events.2", "other")
+	pub("events.1", "one")
+	want(154, "one")
+	px.reset()
+	d.event("disconnected", 15*time.Second)
+	pub("events.1", "while down")
+	d.event("connected", 30*time.Second)
+	want(155, "while down")
+	d.must("oconsumestop 1")
+
+	// After a kept sequence.
+	d.must("oconsume EVENTS - all 152")
+	want(153, "other")
+	want(154, "one")
+	want(155, "while down")
+	d.event("synced", 10*time.Second)
+}

@@ -51,6 +51,9 @@
 //   kvmirror <bucket> <key pattern> [after revision]
 //                                       -> @ok <id>, then a kv event per entry, synced when caught up
 //   kvmirrorstop <id>
+//   oconsume <stream> <filter or -> all|last|new|lastper [start after]
+//                                       -> @ok <id>, then an omsg event per message, synced when caught up
+//   oconsumestop <id>
 //   stat                                -> @ok heap_free=<n> sockets=<n>
 //
 // Replies (lines starting with @, everything else is log output):
@@ -64,7 +67,12 @@
 //   @event reply <b64 data> <b64 headers or ->
 //   @event timeout
 //   @event kv <key> PUT|DEL|PURGE <b64 value> <revision>
+//   @event omsg <subject> <stream seq> <b64 data>
 //   @event synced
+
+// Short pulls, so the tests see them expire and the next one go out.
+#define NATS_ORDERED_EXPIRES_MS 5000UL
+#define NATS_ORDERED_HEARTBEAT_MS 2000UL
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -623,6 +631,30 @@ static void cmd_kvmirror(char* args) {
     else out("@ok %d", id);
 }
 
+static void cmd_oconsume(char* args) {
+    char* stream = strtok(args, " ");
+    char* filter = strtok(NULL, " ");
+    char* policy = strtok(NULL, " ");
+    char* after = strtok(NULL, " ");
+    if (nats == NULL || stream == NULL || filter == NULL || policy == NULL) { out("@err usage"); return; }
+    nats_deliver_policy_t p;
+    if (strcmp(policy, "all") == 0) p = NATS_DELIVER_ALL;
+    else if (strcmp(policy, "last") == 0) p = NATS_DELIVER_LAST;
+    else if (strcmp(policy, "new") == 0) p = NATS_DELIVER_NEW;
+    else if (strcmp(policy, "lastper") == 0) p = NATS_DELIVER_LAST_PER_SUBJECT;
+    else { out("@err usage"); return; }
+    int id = nats->ordered_consume(stream, strcmp(filter, "-") == 0 ? NULL : filter, p,
+        [](const nats_msg_t& m, uint64_t seq) {
+            char* d = b64(m.data, m.size);
+            out("@event omsg %s %llu %s", m.subject, (unsigned long long)seq, d);
+            free(d);
+        },
+        []() { out("@event synced"); },
+        after != NULL ? strtoull(after, NULL, 10) : 0);
+    if (id < 0) out("@err oconsume %s", nats->last_error_string());
+    else out("@ok %d", id);
+}
+
 static void cmd_ack(const char* kind, char* args) {
     char* subject = strtok(args, " ");
     if (nats == NULL || subject == NULL) { out("@err usage"); return; }
@@ -755,6 +787,12 @@ static void handle(char* line) {
     else if (strcmp(line, "kvdel") == 0) cmd_kvdel(args);
     else if (strcmp(line, "kvwatch") == 0) cmd_kvwatch(args);
     else if (strcmp(line, "kvmirror") == 0) cmd_kvmirror(args);
+    else if (strcmp(line, "oconsume") == 0) cmd_oconsume(args);
+    else if (strcmp(line, "oconsumestop") == 0) {
+        if (nats == NULL) { out("@err usage"); return; }
+        nats->ordered_consume_stop(atoi(args));
+        out("@ok");
+    }
     else if (strcmp(line, "kvmirrorstop") == 0) {
         if (nats == NULL || args[0] == '\0') { out("@err usage"); return; }
         nats->kv_mirror_stop(atoi(args));
