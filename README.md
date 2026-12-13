@@ -1189,6 +1189,14 @@ Common configuration options can be customized by defining them before including
 
 ## Version History
 
+### 2.1.0 (2026-12-12)
+- **Object Store and OTA:** `obj_get()` reads an object with its digest checked; `nats_ota_update()` writes one into the next OTA partition. `example/ota` updates itself when a KV key names a new version.
+- **Consumers:** `consume()` pulls from a durable consumer without end; `ordered_consume()` reads a stream in order; `kv_mirror()` keeps a copy of a bucket in step.
+- **KV and JetStream:** `kv_create()`, `kv_update()`, `kv_purge()`, `kv_put_binary()`, `jetstream_publish_with_headers()`, `jetstream_term()`, `jetstream_in_progress()`.
+- **`NATSNKeys::create_user_seed()`** makes a user NKey seed on the device, for a JWT signed for a key that never leaves it.
+- Fixes: concurrent publishes, the offline buffer's lock, late replies, links that die mid-message, large JWTs, and more; see `CHANGELOG.md`.
+- The board checklist was not run for this release.
+
 ### 2.0.1 (2026-12-09)
 - Documentation and packaging only; no behaviour change from 2.0.0.
 - The manifest now asks for ESP-IDF >= 5.5, the oldest line CI builds, instead of >= 4.4.

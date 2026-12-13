@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 2.1.0 (2026-12-12)
+
+New since 2.0.1: Object Store reads and firmware updates over NATS, ordered
+and endless pull consumers, a mirrored KV bucket, conditional KV writes, NKey
+seeds made on the device, and a round of fixes. The board checklist in
+`RELEASING.md` was not run for this release; CI's QEMU suite was.
 
 ### Added
 

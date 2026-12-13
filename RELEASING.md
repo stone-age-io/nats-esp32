@@ -85,6 +85,12 @@ and ESP-IDF version in its README row under "Checked by".
 client reports in CONNECT, so the hardware checklist was not run again: the
 2.0.0 rows stand for it.
 
+2.1.0 was tagged without the checklist: the machine it was released from had
+no Docker for the test servers. CI's QEMU suite passed on both ESP-IDF lines.
+Everything new in 2.1.0 (Object Store, OTA, the consumers, the KV writes, NKey
+seed creation) has therefore not run on a board with this checklist; run it
+before the next release and add the rows here.
+
 2.0.0 ran on ESP-IDF 6.0 only: 5.5 is not installed on the bench, so the
 "at least one board on the oldest" rule went unmet. CI builds and runs the
 protocol suite on both lines, so what is untested is 5.5 on real silicon with
