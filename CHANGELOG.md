@@ -30,6 +30,12 @@ espressif__libsodium are both added as project_managed_components".
 - **The Object Store's SHA-256 is mbedTLS** (PSA on mbedTLS 4), which ESP-IDF
   runs on the chip's SHA engine, and its URL-safe base64 is in `object.h`.
 
+### Added
+
+- **`NATSSha256` (`sha256.h`)**: SHA-256 on mbedTLS 3 or 4, for code that
+  used libsodium's `crypto_hash_sha256_*` through this component, such as
+  checking an `obj_get()` download as it comes.
+
 ## 2.1.0 (2026-12-12)
 
 New since 2.0.1: Object Store reads and firmware updates over NATS, ordered

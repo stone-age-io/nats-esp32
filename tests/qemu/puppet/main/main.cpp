@@ -680,14 +680,14 @@ static void cmd_objget(char* args) {
     char* name64 = strtok(NULL, " ");
     if (nats == NULL || bucket == NULL || name64 == NULL) { out("@err usage"); return; }
     struct Read {
-        crypto_hash_sha256_state sha;
+        NATSSha256 sha;
         size_t bytes = 0;
         int chunks = 0;
         int cancel_at = 0;
         bool skip = false;
     };
     std::shared_ptr<Read> r = std::make_shared<Read>();
-    crypto_hash_sha256_init(&r->sha);
+    r->sha.start();
     for (char* opt = strtok(NULL, " "); opt != NULL; opt = strtok(NULL, " ")) {
         if (strncmp(opt, "cancelat=", 9) == 0) r->cancel_at = atoi(opt + 9);
         else if (strcmp(opt, "skip=1") == 0) r->skip = true;
@@ -700,7 +700,7 @@ static void cmd_objget(char* args) {
             return !r->skip;
         },
         [r](const uint8_t* data, size_t len) {
-            crypto_hash_sha256_update(&r->sha, data, len);
+            r->sha.update(data, len);
             r->bytes += len;
             r->chunks++;
             out("@event objchunk %d", r->chunks);
@@ -708,7 +708,7 @@ static void cmd_objget(char* args) {
         },
         [r](nats_obj_result_t result, const char*) {
             uint8_t h[32];
-            crypto_hash_sha256_final(&r->sha, h);
+            r->sha.finish(h);
             char hex[65];
             for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
             out("@event objdone %s %u %s", NATSObject::result_string(result), (unsigned)r->bytes, hex);
