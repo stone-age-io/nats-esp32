@@ -37,6 +37,7 @@
 #include "headers.h"
 #include "parsers.h"
 #include "nkeys.h"
+#include "object.h"
 #include "transport.h"
 
 // Auto-detect esp_websocket_client availability using __has_include (C++17)
@@ -259,11 +260,16 @@ class NATS {
         struct PullConsumer {
             bool ordered;              // an ordered_consume()
             int batch;                 // messages a pull asks for
+            size_t max_bytes = 0;      // bytes a pull asks for; 0: no limit
             std::string stream;
             std::string filter;        // "" for the whole stream
             nats_deliver_policy_t deliver;
             std::function<void(const nats_msg_t&, uint64_t)> on_msg;
             event_cb on_synced;
+            // Set for a read that can fail for good (obj_get): a message
+            // bigger than max_bytes, or the consumer refused. Without it,
+            // those are retried.
+            std::function<void(const char*)> on_fail;
             uint64_t seq;              // the last stream sequence delivered, or the caller's start
             bool resume;               // start after seq, not by deliver
             std::string name;          // the consumer's, on the server
@@ -276,6 +282,19 @@ class NATS {
             bool stopped = false;
             unsigned long restart_at = 0;  // millis when to make a consumer; 0: none due
             unsigned long last_seen = 0;   // millis of the last message, status or pull
+
+            // A stopped one's callbacks and strings, freed on the client
+            // task between callbacks (process_pulls). The slot, and its
+            // generation, is given to a later consumer.
+            void clear() {
+                on_msg = nullptr;
+                on_synced = nullptr;
+                on_fail = nullptr;
+                stream.clear();
+                filter.clear();
+                name.clear();
+                inbox.clear();
+            }
         };
         std::vector<PullConsumer*> pulls;
 
@@ -3707,27 +3726,8 @@ class NATS {
                 last_error_code = NATS_ERR_INVALID_SUBJECT;
                 return -1;
             }
-            PullConsumer* o = new PullConsumer();
-            if (o == NULL) {
-                last_error_code = NATS_ERR_OUT_OF_MEMORY;
-                return -1;
-            }
-            o->ordered = true;
-            o->batch = NATS_PULL_BATCH;
-            o->stream = stream;
-            o->filter = filter_subject != NULL ? filter_subject : "";
-            o->deliver = deliver;
-            o->on_msg = on_msg;
-            o->on_synced = on_synced;
-            o->seq = start_after;
-            o->resume = start_after != 0;
-
-            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            if (connected) o->restart_at = NATSUtil::millis() | 1;  // the next turn starts it
-            pulls.push_back(o);
-            int id = (int)pulls.size() - 1;
-            xSemaphoreGiveRecursive(mutex);
-            return id;
+            return add_pull(true, stream, NULL, filter_subject, deliver, start_after, NATS_PULL_BATCH, 0,
+                            on_msg, on_synced, nullptr);
         }
 
         // Ends an ordered_consume(). Its callbacks are not called again.
@@ -3757,41 +3757,17 @@ class NATS {
                 last_error_code = NATS_ERR_INVALID_ARG;
                 return -1;
             }
-            PullConsumer* o = new PullConsumer();
-            if (o == NULL) {
-                last_error_code = NATS_ERR_OUT_OF_MEMORY;
-                return -1;
-            }
-            o->ordered = false;
-            o->batch = batch > 0 ? batch : NATS_PULL_BATCH;
-            o->stream = stream;
-            o->name = consumer;
-            o->deliver = NATS_DELIVER_ALL;
-            o->on_msg = [on_msg](const nats_msg_t& m, uint64_t) { on_msg(m); };
-            o->seq = 0;
-            o->resume = false;
-
-            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            if (connected) o->restart_at = NATSUtil::millis() | 1;  // the next turn starts it
-            pulls.push_back(o);
-            int id = (int)pulls.size() - 1;
-            xSemaphoreGiveRecursive(mutex);
-            return id;
+            return add_pull(false, stream, consumer, NULL, NATS_DELIVER_ALL, 0, batch > 0 ? batch : NATS_PULL_BATCH, 0,
+                            [on_msg](const nats_msg_t& m, uint64_t) { on_msg(m); }, nullptr, nullptr);
         }
 
         // Ends a consume() or ordered_consume(). Its callbacks are not called
-        // again. Messages a consume() pulled and did not get are not acked:
-        // the server sends them again after the consumer's AckWait.
+        // again, and its id may be given to a later one: do not use it
+        // after this. Messages a consume() pulled and did not get are not
+        // acked: the server sends them again after the consumer's AckWait.
         void consume_stop(int id) {
             xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            if (id >= 0 && (size_t)id < pulls.size() && !pulls[id]->stopped) {
-                PullConsumer* o = pulls[id];
-                o->stopped = true;
-                o->generation++;
-                o->restart_at = 0;
-                if (o->sid >= 0) unsubscribe(o->sid);
-                o->sid = -1;
-            }
+            if (id >= 0 && (size_t)id < pulls.size()) stop_pull(pulls[id]);
             xSemaphoreGiveRecursive(mutex);
         }
 
@@ -3841,6 +3817,51 @@ class NATS {
 
         // Ends a kv_mirror(). Its callbacks are not called again.
         void kv_mirror_stop(int id) { ordered_consume_stop(id); }
+
+        // ==================== Object Store ====================
+
+        // Reads an object from an Object Store bucket, as nats.go's Get()
+        // does: its info, following a link, then its chunks in order, each
+        // to on_chunk as it comes, then a check of the chunk count, size and
+        // SHA-256 digest. on_done runs once, with how it ended.
+        //
+        // on_info (optional) sees the info first; false skips the download
+        // (NATS_OBJ_CANCELLED), say when its metadata names the version
+        // already running. on_chunk false stops it (NATS_OBJ_CANCELLED).
+        // Nothing is kept: on_chunk writes the data where it goes, and the
+        // data is only known good when on_done says NATS_OBJ_OK.
+        //
+        // Each chunk is read into one buffer, so chunks must be no bigger than
+        // NATS_OBJ_MAX_CHUNK (32 KB): upload with
+        // nats object put --chunk-size 16384. A bigger one ends the read with
+        // NATS_OBJ_CHUNK_TOO_BIG. A reconnect mid-way carries on from the
+        // last chunk read; an object replaced or deleted mid-way ends it with
+        // NATS_OBJ_CHANGED.
+        //
+        // The device's role must allow publishing to
+        // $JS.API.DIRECT.GET.OBJ_<bucket>.$O.<bucket>.M.>,
+        // $JS.API.CONSUMER.CREATE.OBJ_<bucket>.> and
+        // $JS.API.CONSUMER.MSG.NEXT.OBJ_<bucket>.>, and receiving on its
+        // inbox prefix. Callbacks run on the client task. False, with
+        // on_done never called, if it could not start.
+        bool obj_get(const char* bucket, const char* name,
+                     std::function<bool(const nats_obj_info_t&)> on_info,
+                     std::function<bool(const uint8_t* data, size_t len)> on_chunk,
+                     std::function<void(nats_obj_result_t result, const char* why)> on_done) {
+            if (!valid_bucket(bucket) || name == NULL || name[0] == '\0' || !on_chunk || !on_done) {
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return false;
+            }
+            if (!connected) {
+                last_error_code = NATS_ERR_NOT_CONNECTED;
+                return false;
+            }
+            std::shared_ptr<ObjRead> st = std::make_shared<ObjRead>();
+            st->on_info = on_info;
+            st->on_chunk = on_chunk;
+            st->on_done = on_done;
+            return obj_request_info(st, bucket, name, false);
+        }
 
         nats_connection_metrics_t get_metrics() {
             nats_connection_metrics_t current_metrics = metrics;
@@ -4005,12 +4026,15 @@ class NATS {
         // pull has gone silent: no message, status or heartbeat for two
         // heartbeat intervals.
         void process_pulls() {
-            if (!connected) return;
             unsigned long now = NATSUtil::millis();
             xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
             for (size_t i = 0; i < pulls.size(); i++) {
                 PullConsumer* o = pulls[i];
-                if (o->stopped) continue;
+                if (o->stopped) {
+                    if (o->on_msg) o->clear();  // no callback of it is running now
+                    continue;
+                }
+                if (!connected) continue;
                 if (o->restart_at != 0) {
                     if ((long)(now - o->restart_at) >= 0) start_pull(i);
                 } else if (o->sid >= 0 && o->pending > 0 && now - o->last_seen > 2UL * NATS_PULL_HEARTBEAT_MS) {
@@ -4020,6 +4044,188 @@ class NATS {
                 }
             }
             xSemaphoreGiveRecursive(mutex);
+        }
+
+        // ==================== Object Store reads ====================
+
+        // One obj_get(), shared by its callbacks.
+        struct ObjRead {
+            std::function<bool(const nats_obj_info_t&)> on_info;
+            std::function<bool(const uint8_t*, size_t)> on_chunk;
+            std::function<void(nats_obj_result_t, const char*)> on_done;
+            nats_obj_info_t info;
+            crypto_hash_sha256_state sha;
+            uint64_t bytes = 0;
+            uint32_t chunks = 0;
+            int id = -1;               // the chunks' consumer
+            bool done = false;
+        };
+
+        // A bucket name: letters, digits, dash and underscore.
+        static bool valid_bucket(const char* b) {
+            if (b == NULL || b[0] == '\0') return false;
+            for (const char* p = b; *p; p++) {
+                if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+                      *p == '-' || *p == '_')) return false;
+            }
+            return true;
+        }
+
+        void obj_finish(std::shared_ptr<ObjRead> st, nats_obj_result_t result, const char* why) {
+            if (st->done) return;
+            st->done = true;
+            if (st->id >= 0) consume_stop(st->id);
+            if (result != NATS_OBJ_OK && result != NATS_OBJ_CANCELLED) ESP_LOGW(tag, "Object %s: %s (%s)", st->info.name.c_str(),
+                                                NATSObject::result_string(result), why);
+            st->on_done(result, why);
+        }
+
+        // Asks for an object's info: the last message on its meta subject.
+        bool obj_request_info(std::shared_ptr<ObjRead> st, const char* bucket, const char* name, bool via_link) {
+            std::string api = std::string(js_api) + ".DIRECT.GET.OBJ_" + bucket + ".$O." + bucket + ".M." +
+                              NATSObject::encode_name(name);
+            std::string b(bucket);
+            int rid = request_with_timeout(api.c_str(), "",
+                [this, st, b, via_link](nats_msg_t m) { obj_info_reply(st, b, via_link, m); },
+                NATS_OBJ_META_TIMEOUT_MS,
+                [this, st]() { obj_finish(st, NATS_OBJ_ERROR, "no reply to the info request"); });
+            return rid >= 0;
+        }
+
+        void obj_info_reply(std::shared_ptr<ObjRead> st, const std::string& bucket, bool via_link, const nats_msg_t& m) {
+            if (m.status == 404) { obj_finish(st, NATS_OBJ_NOT_FOUND, "no such object"); return; }
+            if (m.status == 503) { obj_finish(st, NATS_OBJ_NOT_FOUND, "no such bucket, or no JetStream"); return; }
+            if (m.status != 0) { obj_finish(st, NATS_OBJ_ERROR, "info request refused"); return; }
+            nats_obj_info_t info;
+            if (!NATSObject::parse_info(m.data, (size_t)m.size, &info)) {
+                obj_finish(st, NATS_OBJ_ERROR, "unreadable object info");
+                return;
+            }
+            st->info = info;
+            if (info.deleted) { obj_finish(st, NATS_OBJ_NOT_FOUND, "deleted"); return; }
+            if (info.is_link()) {
+                // Only to an object, and only once, as nats.go allows.
+                if (via_link) { obj_finish(st, NATS_OBJ_ERROR, "a link to a link"); return; }
+                if (info.link_name.empty()) { obj_finish(st, NATS_OBJ_ERROR, "a link to a whole bucket"); return; }
+                if (!valid_bucket(info.link_bucket.c_str()) ||
+                    !obj_request_info(st, info.link_bucket.c_str(), info.link_name.c_str(), true)) {
+                    obj_finish(st, NATS_OBJ_ERROR, "could not ask for the linked object");
+                }
+                return;
+            }
+            if (st->on_info && !st->on_info(info)) { obj_finish(st, NATS_OBJ_CANCELLED, "on_info declined it"); return; }
+            if (info.chunks == 0 || info.size == 0) {
+                obj_finish(st, info.size == 0 && info.chunks == 0 ? NATS_OBJ_OK : NATS_OBJ_CORRUPT, "empty");
+                return;
+            }
+            crypto_hash_sha256_init(&st->sha);
+            std::string stream = "OBJ_" + bucket;
+            std::string chunks = "$O." + bucket + ".C." + info.nuid;
+            // One chunk a pull, at most max_bytes: a bigger chunk is refused
+            // by the server, not read into a buffer the device cannot spare.
+            st->id = add_pull(true, stream.c_str(), NULL, chunks.c_str(), NATS_DELIVER_ALL, 0, 1,
+                              NATS_OBJ_MAX_CHUNK + 1024,
+                              [this, st](const nats_msg_t& e, uint64_t) { obj_chunk(st, e); },
+                              [this, st]() {
+                                  // Caught up with chunks still missing: purged.
+                                  if (st->chunks < st->info.chunks)
+                                      obj_finish(st, NATS_OBJ_CHANGED, "its chunks are gone: replaced or deleted");
+                              },
+                              [this, st](const char* why) {
+                                  obj_finish(st, strstr(why, "max_bytes") != NULL ? NATS_OBJ_CHUNK_TOO_BIG : NATS_OBJ_ERROR, why);
+                              });
+            if (st->id < 0) obj_finish(st, NATS_OBJ_ERROR, "no consumer for its chunks");
+        }
+
+        void obj_chunk(std::shared_ptr<ObjRead> st, const nats_msg_t& e) {
+            if (st->done) return;
+            size_t len = (size_t)e.size;
+            if (st->chunks + 1 > st->info.chunks || st->bytes + len > st->info.size) {
+                obj_finish(st, NATS_OBJ_CORRUPT, "more data than its info says");
+                return;
+            }
+            crypto_hash_sha256_update(&st->sha, (const unsigned char*)e.data, len);
+            st->bytes += len;
+            st->chunks++;
+            if (!st->on_chunk((const uint8_t*)e.data, len)) {
+                obj_finish(st, NATS_OBJ_CANCELLED, "on_chunk stopped it");
+                return;
+            }
+            if (st->chunks < st->info.chunks) return;
+            if (st->bytes != st->info.size) {
+                obj_finish(st, NATS_OBJ_CORRUPT, "less data than its info says");
+                return;
+            }
+            uint8_t got[32], want[32];
+            crypto_hash_sha256_final(&st->sha, got);
+            if (!st->info.digest.empty()) {
+                if (!NATSObject::decode_digest(st->info.digest, want)) {
+                    obj_finish(st, NATS_OBJ_CORRUPT, "unreadable digest");
+                    return;
+                }
+                if (sodium_memcmp(got, want, 32) != 0) {
+                    obj_finish(st, NATS_OBJ_CORRUPT, "digest mismatch");
+                    return;
+                }
+            }
+            obj_finish(st, NATS_OBJ_OK, "");
+        }
+
+        // A consumer in a free slot, or a new one; the next turn starts it if
+        // connected. Arguments are checked by the caller.
+        int add_pull(bool ordered_read, const char* stream, const char* name, const char* filter,
+                     nats_deliver_policy_t deliver, uint64_t start_after, int batch, size_t max_bytes,
+                     std::function<void(const nats_msg_t&, uint64_t)> on_msg, event_cb on_synced,
+                     std::function<void(const char*)> on_fail) {
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+            int id = -1;
+            for (size_t i = 0; i < pulls.size(); i++) {
+                if (pulls[i]->stopped && !pulls[i]->on_msg) {
+                    id = (int)i;
+                    break;
+                }
+            }
+            PullConsumer* o;
+            if (id >= 0) {
+                o = pulls[id];
+                uint32_t gen = o->generation;  // kept: the old one's late deliveries stay dropped
+                *o = PullConsumer();
+                o->generation = gen;
+            } else {
+                o = new PullConsumer();
+                if (o == NULL) {
+                    xSemaphoreGiveRecursive(mutex);
+                    last_error_code = NATS_ERR_OUT_OF_MEMORY;
+                    return -1;
+                }
+                pulls.push_back(o);
+                id = (int)pulls.size() - 1;
+            }
+            o->ordered = ordered_read;
+            o->batch = batch;
+            o->max_bytes = max_bytes;
+            o->stream = stream;
+            o->name = name != NULL ? name : "";
+            o->filter = filter != NULL ? filter : "";
+            o->deliver = deliver;
+            o->on_msg = on_msg;
+            o->on_synced = on_synced;
+            o->on_fail = on_fail;
+            o->seq = start_after;
+            o->resume = start_after != 0;
+            if (connected) o->restart_at = NATSUtil::millis() | 1;
+            xSemaphoreGiveRecursive(mutex);
+            return id;
+        }
+
+        // Called with mutex held.
+        void stop_pull(PullConsumer* o) {
+            if (o->stopped) return;
+            o->stopped = true;
+            o->generation++;
+            o->restart_at = 0;
+            if (o->sid >= 0) unsubscribe(o->sid);
+            o->sid = -1;
         }
 
         // Called with mutex held. Restarting from a callback: the next turn
@@ -4099,7 +4305,7 @@ class NATS {
                 rid = request_with_timeout(api, body,
                     [this, id, gen](nats_msg_t e) { ordered_created(id, gen, e); },
                     NATS_ORDERED_CREATE_TIMEOUT_MS,
-                    [this, id, gen]() { pull_failed(id, gen, "no reply to the consumer create"); });
+                    [this, id, gen]() { pull_failed(id, gen, "no reply to the consumer create", false); });
             }
             cJSON_free(body);
             if (rid < 0) restart_pull_soon(o, NATS_PULL_RETRY_MS);
@@ -4113,10 +4319,12 @@ class NATS {
             int n = snprintf(api, sizeof(api), "%s.CONSUMER.MSG.NEXT.%s.%s", js_api,
                              o->stream.c_str(), o->name.c_str());
             if (n <= 0 || n >= (int)sizeof(api)) return;
-            char body[128];
-            snprintf(body, sizeof(body), "{\"batch\":%d,\"expires\":%llu,\"idle_heartbeat\":%llu}",
-                     o->batch, (unsigned long long)NATS_PULL_EXPIRES_MS * 1000000ULL,
-                     (unsigned long long)NATS_PULL_HEARTBEAT_MS * 1000000ULL);
+            char body[160];
+            int b = snprintf(body, sizeof(body), "{\"batch\":%d,\"expires\":%llu,\"idle_heartbeat\":%llu",
+                             o->batch, (unsigned long long)NATS_PULL_EXPIRES_MS * 1000000ULL,
+                             (unsigned long long)NATS_PULL_HEARTBEAT_MS * 1000000ULL);
+            if (o->max_bytes > 0) b += snprintf(body + b, sizeof(body) - b, ",\"max_bytes\":%zu", o->max_bytes);
+            snprintf(body + b, sizeof(body) - b, "}");
             publish(api, body, o->inbox.c_str());
             o->pending += o->batch;
             o->last_seen = NATSUtil::millis();
@@ -4125,7 +4333,7 @@ class NATS {
         // The reply to a consumer create: then the first pull.
         void ordered_created(size_t id, uint32_t gen, const nats_msg_t& e) {
             if (e.status == 503) {
-                pull_failed(id, gen, "no JetStream (503)");
+                pull_failed(id, gen, "no JetStream (503)", true);
                 return;
             }
             int code = 0;
@@ -4134,7 +4342,7 @@ class NATS {
                 char why[160];
                 snprintf(why, sizeof(why), "consumer refused: %d %s", code, desc != NULL ? desc : "");
                 free((void*)desc);
-                pull_failed(id, gen, why);
+                pull_failed(id, gen, why, true);
                 return;
             }
             // Nothing to deliver: caught up already. A consumer of new
@@ -4171,14 +4379,23 @@ class NATS {
             if (fire && o->on_synced) o->on_synced();
         }
 
-        void pull_failed(size_t id, uint32_t gen, const char* why) {
+        // final: the server refused, so retrying will not help a read that
+        // can fail (on_fail set); the others retry.
+        void pull_failed(size_t id, uint32_t gen, const char* why, bool final) {
             xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
             PullConsumer* o = pulls[id];
+            bool give_up = false;
             if (!o->stopped && o->generation == gen) {
-                ESP_LOGW(tag, "Consumer on %s: %s; retrying", o->stream.c_str(), why);  // name not known yet
-                restart_pull_soon(o, NATS_PULL_RETRY_MS);
+                if (final && o->on_fail) {
+                    stop_pull(o);
+                    give_up = true;
+                } else {
+                    ESP_LOGW(tag, "Consumer on %s: %s; retrying", o->stream.c_str(), why);
+                    restart_pull_soon(o, NATS_PULL_RETRY_MS);
+                }
             }
             xSemaphoreGiveRecursive(mutex);
+            if (give_up) o->on_fail(why);  // cleared only by process_pulls, on this task
         }
 
         // A message on the consumer's inbox: a delivery, a heartbeat, or a
@@ -4202,11 +4419,26 @@ class NATS {
                 // message too big) says what it did not deliver: ask again.
                 // Anything else (409 consumer deleted, 400) is the end of
                 // this consumer.
-                char v[24];
+                char v[24], desc[64];
+                NATSHeaders::description(e.headers, e.header_size, desc, sizeof(desc));
+                if (e.status == 409 && strstr(desc, "MaxBytes") != NULL && o->on_fail) {
+                    // The next message will never fit: retrying asks for it again.
+                    stop_pull(o);
+                    xSemaphoreGiveRecursive(mutex);
+                    o->on_fail("a message is bigger than max_bytes");
+                    return;
+                }
                 if (NATSHeaders::get(e.headers, e.header_size, "Nats-Pending-Messages", v, sizeof(v))) {
-                    o->pending -= atoi(v);
-                    if (o->pending < 0) o->pending = 0;
-                    pull_more(o);
+                    if (o->ordered && !o->synced && e.status == 408) {
+                        // A whole pull went by without the messages the
+                        // consumer said it had: they were purged. A new
+                        // consumer says what is left, and syncs.
+                        restart_pull_soon(o, 0);
+                    } else {
+                        o->pending -= atoi(v);
+                        if (o->pending < 0) o->pending = 0;
+                        pull_more(o);
+                    }
                 } else {
                     ESP_LOGW(tag, "Consumer %s on %s: status %d; starting again", o->name.c_str(), o->stream.c_str(), e.status);
                     restart_pull_soon(o, NATS_PULL_RETRY_MS);
@@ -4238,10 +4470,10 @@ class NATS {
             pull_more(o);
             xSemaphoreGiveRecursive(mutex);
 
-            // on_msg and on_synced are set once and the consumer is never
-            // freed while the client lives: safe to call without the mutex.
+            // Callbacks are cleared only by process_pulls, on this task, so
+            // they are safe to call without the mutex. on_msg may stop it.
             o->on_msg(e, stream_seq);
-            if (sync && o->on_synced) o->on_synced();
+            if (sync && !o->stopped && o->on_synced) o->on_synced();
         }
 
         // One turn of the client task: read, request timeouts, PINGs, reconnect.

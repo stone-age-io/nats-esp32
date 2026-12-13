@@ -20,6 +20,19 @@
 - **`NATSParsers::api_err_code()`**: the `err_code` of a JetStream error, which
   names it more exactly than `code`.
 
+- **`obj_get()` reads an Object Store object**, as nats.go's `Get()` does:
+  its info, following a link, then its chunks in order to a callback, then a
+  check of the chunk count, size and SHA-256 digest. Chunks must be no bigger
+  than `NATS_OBJ_MAX_CHUNK` (32 KB; upload with `--chunk-size 16384`): a
+  bigger one is refused by the server and ends the read with
+  `NATS_OBJ_CHUNK_TOO_BIG`, the connection kept. A reconnect mid-way carries
+  on; an object replaced mid-way ends it with `NATS_OBJ_CHANGED`.
+- **`ota.h`: `nats_ota_update()`** writes an object into the next OTA
+  partition as it downloads, checks the image with `esp_ota_end`, and makes it
+  the boot partition. The component now requires `app_update`.
+- **An ordered consumer whose pending messages are purged** while it catches
+  up (a whole pull goes by without them) makes a new consumer, which says it
+  has caught up, instead of waiting for messages that will not come.
 - **`consume()` pulls from a durable consumer without end**, as nats.go's
   `Consume()` does: up to `batch` messages asked for, more when half have
   come, expired pulls renewed, and a fresh pull after a reconnect, a silent

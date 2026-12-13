@@ -4,10 +4,14 @@ package qemu_test
 // its "done when" belongs to.
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -1869,4 +1873,171 @@ func TestConsume(t *testing.T) {
 	d.must("consumestop 0")
 	pub("unseen")
 	d.noEvent("msg ", 3*time.Second)
+}
+
+// objectData is n bytes that differ from chunk to chunk.
+func objectData(n int, seed byte) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i) ^ byte(i>>8)*31 ^ seed
+	}
+	return b
+}
+
+// putObject stores data as name, in chunks of chunkSize bytes.
+func putObject(t *testing.T, obs nats.ObjectStore, name string, data []byte, chunkSize uint32) {
+	t.Helper()
+	meta := &nats.ObjectMeta{Name: name, Opts: &nats.ObjectMetaOptions{ChunkSize: chunkSize}}
+	if _, err := obs.Put(meta, bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// objDone waits for an objdone event: its result, byte count and hash.
+func objDone(t *testing.T, d *device, within time.Duration) (string, int, string) {
+	t.Helper()
+	e := d.event("objdone ", within)
+	f := strings.Fields(e)
+	if len(f) != 4 {
+		t.Fatalf("objdone: %s", e)
+	}
+	n, err := strconv.Atoi(f[2])
+	if err != nil {
+		t.Fatalf("objdone: %s", e)
+	}
+	return f[1], n, f[3]
+}
+
+func sha256Hex(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// Object Store reads: an object in several chunks, an empty one, a link,
+// what is missing or deleted, a chunk too big (refused, the link kept),
+// cancelling, a reconnect mid-way (it carries on), and an object replaced
+// mid-way (it ends).
+func TestObjectGet(t *testing.T) {
+	s, js := startJetStream(t)
+	obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "files", Storage: nats.MemoryStorage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := objectData(100000, 1)
+	putObject(t, obs, "dir/data v1.bin", data, 16384) // 7 chunks, the last partial
+	if _, err := obs.PutBytes("empty", nil); err != nil {
+		t.Fatal(err)
+	}
+	info, err := obs.GetInfo("dir/data v1.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := obs.AddLink("latest", info); err != nil {
+		t.Fatal(err)
+	}
+	putObject(t, obs, "gone", data[:100], 16384)
+	if err := obs.Delete("gone"); err != nil {
+		t.Fatal(err)
+	}
+	putObject(t, obs, "big", objectData(70000, 2), 65536)
+
+	px := startProxy(t, s)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(px.connectArgs())
+
+	get := func(name string, opts ...string) {
+		t.Helper()
+		d.must(strings.Join(append([]string{"objget files", b64(name)}, opts...), " "))
+	}
+	want := func(result string, wantData []byte) {
+		t.Helper()
+		r, n, h := objDone(t, d, 60*time.Second)
+		if r != result || (wantData != nil && (n != len(wantData) || h != sha256Hex(wantData))) {
+			t.Fatalf("got %s %d %s; want %s %d %s", r, n, h, result, len(wantData), sha256Hex(wantData))
+		}
+	}
+
+	get("dir/data v1.bin")
+	if e := d.event("objinfo ", 10*time.Second); e != "objinfo 100000 7" {
+		t.Fatalf("info: %s", e)
+	}
+	want("OK", data)
+	get("empty")
+	want("OK", []byte{})
+	get("latest")
+	want("OK", data)
+	get("nothing")
+	want("NOT_FOUND", nil)
+	get("gone")
+	want("NOT_FOUND", nil)
+	d.must("objget nobucket " + b64("x"))
+	want("NOT_FOUND", nil)
+
+	// A 64 KB chunk is refused by the server, not read into a buffer.
+	get("big")
+	want("CHUNK_TOO_BIG", nil)
+	d.must("flush")
+	d.noEvent("disconnected", time.Second)
+
+	get("dir/data v1.bin", "cancelat=2")
+	want("CANCELLED", data[:32768])
+	get("dir/data v1.bin", "skip=1")
+	want("CANCELLED", []byte{})
+
+	// The link is cut after the third chunk: the read carries on after it.
+	large := objectData(600000, 3) // 37 chunks
+	putObject(t, obs, "large", large, 16384)
+	get("large")
+	d.event("objchunk 3", 30*time.Second)
+	px.hold()
+	time.Sleep(300 * time.Millisecond)
+	px.reset()
+	d.event("disconnected", 15*time.Second)
+	d.event("connected", 30*time.Second)
+	want("OK", large)
+
+	// Replaced after the first chunk: the old chunks are purged.
+	get("large")
+	d.event("objchunk 1", 30*time.Second)
+	putObject(t, obs, "large", objectData(600000, 4), 16384)
+	want("CHANGED", nil)
+}
+
+// A firmware update: a corrupt image is downloaded but refused by
+// esp_ota_end, and the boot partition stays; the puppet's own image is
+// installed into the first OTA slot.
+func TestOTA(t *testing.T) {
+	s, js := startJetStream(t)
+	obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "firmware", Storage: nats.MemoryStorage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := os.ReadFile("puppet/build/nats-qemu-puppet.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := bytes.Clone(image)
+	bad[len(bad)/2] ^= 0xff
+	putObject(t, obs, "bad.bin", bad, 16384)
+	putObject(t, obs, "app.bin", image, 16384)
+
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(connectArgs(s))
+
+	d.must("ota firmware " + b64("bad.bin"))
+	e := d.event("ota ", 3*time.Minute)
+	if f := strings.Fields(e); len(f) != 5 || f[1] != "OK" || f[2] != "ESP_ERR_OTA_VALIDATE_FAILED" || f[4] != "factory" {
+		t.Fatalf("a corrupt image: %s", e)
+	}
+	d.must("ota firmware " + b64("app.bin"))
+	e = d.event("ota ", 3*time.Minute)
+	if f := strings.Fields(e); len(f) != 5 || f[1] != "OK" || f[2] != "ESP_OK" || f[4] != "ota_0" {
+		t.Fatalf("the image: %s", e)
+	}
+	d.must("ota firmware " + b64("missing.bin"))
+	if f := strings.Fields(d.event("ota ", 30*time.Second)); len(f) != 5 || f[1] != "NOT_FOUND" || f[2] != "ESP_FAIL" {
+		t.Fatalf("a missing image: %v", f)
+	}
 }

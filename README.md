@@ -68,9 +68,16 @@ ESP32-C6, ESP-IDF 6.0.
 | WebSocket (`ws://`, `wss://`), reconnect after a server restart; a burst bigger than the receive buffer | Tested | `TestWebSocket`, `TestWebSocketTLS`, `TestWebSocketBurst` |
 | JetStream domain (`set_jetstream_domain`) for KV and JetStream API requests | Tested | `TestJetStreamDomain` |
 | JetStream publish with ack, deduplication | Tested | `TestJetStreamPublish`, `test_pub_ack_*` |
+| JetStream publish of binary data with headers the server checks (`Nats-Expected-*`) | Tested | `TestJetStreamPublishHeaders`, `test_api_err_code` |
 | JetStream fetch, ack, nak, nak with a delay; a short fetch ends and frees its subscription, heartbeats not passed on | Tested | `TestJetStreamFetch`, `TestJetStreamFetchEnds` |
+| Term and in-progress acks: nothing redelivered past the AckWait | Tested | `TestJetStreamTermAndInProgress` |
+| `consume()`: pulling from a durable consumer without end, across pulls, expiry, a nak, the consumer made again, a reconnect | Tested | `TestConsume` |
+| `ordered_consume()`: a stream in order across pulls and expiry; new messages only, kept across a reconnect; resume after a sequence | Tested | `TestOrderedConsume` |
 | Key-Value get (a direct get, scopeable per key), put, delete, watch; keys with `/` and `=` | Tested | `TestJetStreamDomain`, `TestKeyValue` |
+| Key-Value create and update with a revision check (a deleted key created again), purge, binary values | Tested | `TestKeyValueCreateUpdatePurge` |
 | Key-Value mirror: every key's current entry, deletes included, then each change; a delete missed while the link was down arrives after the reconnect; resume after a revision | Tested | `TestKeyValueMirror`, `test_ack_subject_*` |
+| Object Store read (`obj_get`): chunks, size and SHA-256 checked; empty objects, links, missing and deleted ones; a chunk too big refused with the connection kept; carrying on after a reconnect; an object replaced mid-way | Tested | `TestObjectGet`, `tests/host/test_object.cpp` |
+| Firmware update from an Object Store (`nats_ota_update`, `ota.h`): installed into the next OTA slot; a corrupt image refused | Tested | `TestOTA` |
 | Offline message buffering, replayed on reconnect | Tested | `TestServerRestart` |
 | Connection metrics: the reconnection count (`get_metrics`) | Tested | `TestServerRestart`, `TestWebSocket` |
 | Callbacks as `std::function` (lambdas that capture, member functions) | Tested, free functions; member function builds | every scenario; `example/` |
@@ -79,8 +86,9 @@ ESP32-C6, ESP-IDF 6.0.
 JetStream and Key-Value work on streams, consumers and buckets that already
 exist: an admin creates them (for example with the `nats` CLI), not the device.
 The client has no API for creating, changing or deleting them. The one
-exception is the ephemeral consumer `kv_mirror()` makes for itself, which the
-server removes once nobody reads it.
+exception is the ephemeral consumer `ordered_consume()` makes for itself (and
+`kv_mirror()` and `obj_get()` through it), which the server removes once
+nobody reads it.
 
 A device that can connect to either a leaf node or the hub should set the
 JetStream domain the buckets live in, `set_jetstream_domain("hub")`: without
@@ -930,6 +938,85 @@ nats.kv_watch("device-config", "*", [](NATS::msg e) {
     reload_config();
 });
 ```
+
+## Object Store and Firmware Updates
+
+`obj_get` reads an object from an Object Store bucket, as nats.go's `Get()`
+does: its info (following a link), then its chunks in order, each to a
+callback as it comes, then a check of the chunk count, size and SHA-256
+digest. Nothing is kept in memory: the callback writes each chunk where it
+goes, and the data is only known good when `on_done` says `NATS_OBJ_OK`.
+
+```c
+nats.obj_get("files", "calibration.bin",
+    [](const nats_obj_info_t& info) {
+        return info.size <= sizeof(cal_buf);      // false: skip it
+    },
+    [](const uint8_t* data, size_t len) {
+        memcpy(cal_buf + cal_len, data, len);
+        cal_len += len;
+        return true;                              // false: stop
+    },
+    [](nats_obj_result_t result, const char* why) {
+        if (result == NATS_OBJ_OK) apply_calibration(cal_buf, cal_len);
+        else ESP_LOGW(TAG, "%s: %s", NATSObject::result_string(result), why);
+    });
+```
+
+**Upload with small chunks.** Each chunk is read into one buffer, and
+nats.go's default chunk is 128 KB, more than an ESP32 without PSRAM can spare.
+`obj_get` takes chunks up to `NATS_OBJ_MAX_CHUNK` (32 KB); upload with
+
+```bash
+nats object put files calibration.bin --chunk-size 16384
+```
+
+A bigger chunk is refused by the server before it is sent, and the read ends
+with `NATS_OBJ_CHUNK_TOO_BIG`; the connection is kept. A board with PSRAM can
+raise `NATS_OBJ_MAX_CHUNK`.
+
+A reconnect mid-way carries on from the last chunk read. An object replaced
+or deleted mid-way ends the read with `NATS_OBJ_CHANGED`. Results:
+`NATS_OBJ_OK`, `NOT_FOUND` (or deleted, or no bucket), `CANCELLED`,
+`CHUNK_TOO_BIG`, `CHANGED`, `CORRUPT` (size or digest wrong), `ERROR`. The
+device's role must allow publishing to
+`$JS.API.DIRECT.GET.OBJ_<bucket>.$O.<bucket>.M.>`,
+`$JS.API.CONSUMER.CREATE.OBJ_<bucket>.>` and
+`$JS.API.CONSUMER.MSG.NEXT.OBJ_<bucket>.>`: reading, nothing more.
+
+### Firmware Updates
+
+`ota.h` adds `nats_ota_update`, which writes an object into the next OTA
+partition as it downloads, checks the image (`esp_ota_end`: its hash, and its
+signature with signed apps), and makes it the boot partition. It does not
+reboot: the application chooses when.
+
+```c
+#include "espidf_nats/ota.h"
+
+nats_ota_update(nats, "firmware", "app-1.4.2.bin",
+    [](nats_obj_result_t result, esp_err_t err, const char* why) {
+        if (result == NATS_OBJ_OK && err == ESP_OK) esp_restart();
+        ESP_LOGW(TAG, "update failed: %s %s %s", NATSObject::result_string(result), esp_err_to_name(err), why);
+    });
+```
+
+```bash
+nats object put firmware build/app.bin --name app-1.4.2.bin --chunk-size 16384
+```
+
+The partition table needs two OTA slots (`CONFIG_PARTITION_TABLE_TWO_OTA`, or
+your own). The flash is erased as the data comes, so the connection is not
+held up by one long erase. With `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, the
+new firmware must call `esp_ota_mark_app_valid_cancel_rollback()` once it knows
+it works, connected to NATS again say, or the next reset goes back to the old
+one.
+
+What to install, and when, is the application's choice. One way: a
+`kv_mirror` of a key such as `fw.<model>` holding the object's name and
+version; when the version differs from `esp_app_get_description()->version`,
+update. The optional `on_info` argument sees the object's info, its
+`metadata` included, before anything is written.
 
 ## Reliability Features
 

@@ -95,6 +95,17 @@
 #define NATS_ORDERED_INACTIVE_MS 120000UL
 #endif
 
+// obj_get(): the biggest chunk it takes. Each is read into one buffer, so
+// upload with chunks no bigger (nats object put --chunk-size 16384); a bigger
+// one ends the read with NATS_OBJ_CHUNK_TOO_BIG. A board with PSRAM can raise
+// it. META_TIMEOUT: how long to wait for an object's info.
+#ifndef NATS_OBJ_MAX_CHUNK
+#define NATS_OBJ_MAX_CHUNK 32768
+#endif
+#ifndef NATS_OBJ_META_TIMEOUT_MS
+#define NATS_OBJ_META_TIMEOUT_MS 5000UL
+#endif
+
 // Protocol constants
 #define NATS_CR_LF "\r\n"
 #define NATS_CTRL_MSG "MSG"

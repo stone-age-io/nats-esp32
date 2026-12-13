@@ -56,6 +56,9 @@
 //   oconsumestop <id>
 //   consume <stream> <consumer> [batch] -> @ok <id>, then a msg event each
 //   consumestop <id>
+//   objget <bucket> <b64 name> [cancelat=<n>] [skip=1]
+//                                       -> @ok, then objinfo, an objchunk per chunk, and objdone
+//   ota <bucket> <b64 name>             -> @ok, then an ota event
 //   stat                                -> @ok heap_free=<n> sockets=<n>
 //
 // Replies (lines starting with @, everything else is log output):
@@ -70,6 +73,10 @@
 //   @event timeout
 //   @event kv <key> PUT|DEL|PURGE <b64 value> <revision>
 //   @event omsg <subject> <stream seq> <b64 data>
+//   @event objinfo <size> <chunks>
+//   @event objchunk <n>                 (the nth chunk came)
+//   @event objdone <result> <bytes> <hex SHA-256 of the bytes on_chunk got>
+//   @event ota <result> <esp_err name> <b64 why or -> <boot partition label>
 //   @event synced
 
 // Short pulls, so the tests see them expire and the next one go out.
@@ -91,6 +98,7 @@
 #include "esp_netif.h"
 #include "espidf_nats.h"
 #include "espidf_nats/service.h"
+#include "espidf_nats/ota.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -667,6 +675,67 @@ static void cmd_consume(char* args) {
     else out("@ok %d", id);
 }
 
+static void cmd_objget(char* args) {
+    char* bucket = strtok(args, " ");
+    char* name64 = strtok(NULL, " ");
+    if (nats == NULL || bucket == NULL || name64 == NULL) { out("@err usage"); return; }
+    struct Read {
+        crypto_hash_sha256_state sha;
+        size_t bytes = 0;
+        int chunks = 0;
+        int cancel_at = 0;
+        bool skip = false;
+    };
+    std::shared_ptr<Read> r = std::make_shared<Read>();
+    crypto_hash_sha256_init(&r->sha);
+    for (char* opt = strtok(NULL, " "); opt != NULL; opt = strtok(NULL, " ")) {
+        if (strncmp(opt, "cancelat=", 9) == 0) r->cancel_at = atoi(opt + 9);
+        else if (strcmp(opt, "skip=1") == 0) r->skip = true;
+    }
+    char* name = unb64(name64);
+    if (name == NULL) { out("@err base64"); return; }
+    bool ok = nats->obj_get(bucket, name,
+        [r](const nats_obj_info_t& i) {
+            out("@event objinfo %llu %u", (unsigned long long)i.size, (unsigned)i.chunks);
+            return !r->skip;
+        },
+        [r](const uint8_t* data, size_t len) {
+            crypto_hash_sha256_update(&r->sha, data, len);
+            r->bytes += len;
+            r->chunks++;
+            out("@event objchunk %d", r->chunks);
+            return r->cancel_at == 0 || r->chunks < r->cancel_at;
+        },
+        [r](nats_obj_result_t result, const char*) {
+            uint8_t h[32];
+            crypto_hash_sha256_final(&r->sha, h);
+            char hex[65];
+            for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+            out("@event objdone %s %u %s", NATSObject::result_string(result), (unsigned)r->bytes, hex);
+        });
+    free(name);
+    if (ok) out("@ok");
+    else out("@err objget %s", nats->last_error_string());
+}
+
+static void cmd_ota(char* args) {
+    char* bucket = strtok(args, " ");
+    char* name64 = strtok(NULL, " ");
+    if (nats == NULL || bucket == NULL || name64 == NULL) { out("@err usage"); return; }
+    char* name = unb64(name64);
+    if (name == NULL) { out("@err base64"); return; }
+    bool ok = nats_ota_update(*nats, bucket, name, [](nats_obj_result_t result, esp_err_t err, const char* why) {
+        const esp_partition_t* boot = esp_ota_get_boot_partition();
+        char* w = b64(why, strlen(why));
+        out("@event ota %s %s %s %s", NATSObject::result_string(result), esp_err_to_name(err), w,
+            boot != NULL ? boot->label : "-");
+        free(w);
+    });
+    free(name);
+    if (ok) out("@ok");
+    else out("@err ota %s", nats->last_error_string());
+}
+
 static void cmd_ack(const char* kind, char* args) {
     char* subject = strtok(args, " ");
     if (nats == NULL || subject == NULL) { out("@err usage"); return; }
@@ -801,6 +870,8 @@ static void handle(char* line) {
     else if (strcmp(line, "kvmirror") == 0) cmd_kvmirror(args);
     else if (strcmp(line, "oconsume") == 0) cmd_oconsume(args);
     else if (strcmp(line, "consume") == 0) cmd_consume(args);
+    else if (strcmp(line, "objget") == 0) cmd_objget(args);
+    else if (strcmp(line, "ota") == 0) cmd_ota(args);
     else if (strcmp(line, "consumestop") == 0) {
         if (nats == NULL) { out("@err usage"); return; }
         nats->consume_stop(atoi(args));

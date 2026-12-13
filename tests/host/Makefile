@@ -4,7 +4,7 @@ LDFLAGS = -lcjson
 
 .PHONY: all clean test
 
-all: test_utils test_parsers test_headers test_nkeys
+all: test_utils test_parsers test_headers test_nkeys test_object
 
 FAKE_HEADERS = $(wildcard fake_esp_idf/*.h fake_esp_idf/**/*.h)
 
@@ -20,7 +20,10 @@ test_headers: test_headers.cpp ../../include/espidf_nats/headers.h
 test_nkeys: test_nkeys.cpp ../../include/espidf_nats/nkeys.h
 	$(CXX) $(CXXFLAGS) $< -o $@ -lsodium
 
-test: test_utils test_parsers test_headers test_nkeys
+test_object: test_object.cpp ../../include/espidf_nats/object.h $(FAKE_HEADERS)
+	$(CXX) $(CXXFLAGS) $< -o $@ -lcjson -lsodium
+
+test: test_utils test_parsers test_headers test_nkeys test_object
 	@echo ""
 	@echo "=== Running test_utils ==="
 	./test_utils
@@ -34,7 +37,10 @@ test: test_utils test_parsers test_headers test_nkeys
 	@echo "=== Running test_nkeys ==="
 	./test_nkeys
 	@echo ""
+	@echo "=== Running test_object ==="
+	./test_object
+	@echo ""
 	@echo "All tests complete."
 
 clean:
-	rm -f test_utils test_parsers test_headers test_nkeys
+	rm -f test_utils test_parsers test_headers test_nkeys test_object
