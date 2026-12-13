@@ -1,15 +1,25 @@
 /**
  * Host-side unit tests for NATSNKeys (nkeys.h), against vectors made with
  * Go's github.com/nats-io/nkeys (v0.5.1): nkeys.EncodeSeed(PrefixByteUser, raw)
- * and the public key of each, and one seed from nkeys.CreateUser().
+ * and the public key of each, and one seed from nkeys.CreateUser(). The
+ * Ed25519 under them (ed25519.h, a vendored Monocypher) is checked against
+ * RFC 8032 and against libsodium, byte for byte.
+ *
+ * libsodium is here only to check against: the library does not use it.
+ * Linking both into one binary also shows that Monocypher's symbols stay
+ * out of libsodium's way.
  *
  * Compile: cd tests/host && make test_nkeys   (needs libsodium-dev)
  */
 
 #include "espidf_nats/nkeys.h"
+#include "rfc8032_vectors.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+
+#include <sodium.h>
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -158,6 +168,7 @@ void test_create_user_seed() {
     ASSERT(strlen(pub) == 56 && pub[0] == 'U', "56 chars, U...");
 
     // The signature checks against the key derived from the raw seed.
+    ASSERT(sodium_init() >= 0, "sodium_init");
     uint8_t pk[crypto_sign_PUBLICKEYBYTES], sk[crypto_sign_SECRETKEYBYTES], sig[64];
     crypto_sign_seed_keypair(pk, sk, raw);
     const char* nonce = "nonce-123";
@@ -168,9 +179,58 @@ void test_create_user_seed() {
     PASS();
 }
 
+static size_t from_hex(const char* hex, uint8_t* out, size_t cap) {
+    size_t n = strlen(hex) / 2;
+    if (n > cap) return (size_t)-1;
+    for (size_t i = 0; i < n; i++) {
+        unsigned b = 0;
+        sscanf(hex + 2 * i, "%2x", &b);
+        out[i] = (uint8_t)b;
+    }
+    return n;
+}
+
+void test_rfc8032() {
+    TEST("nats_ed25519: RFC 8032 section 7.1 vectors");
+    static uint8_t msg[2048];
+    for (const auto& v : RFC8032_VECTORS) {
+        uint8_t seed[32], pk_want[32], sig_want[64], pk[32], sig[64];
+        ASSERT(from_hex(v.secret_key, seed, 32) == 32, v.name);
+        ASSERT(from_hex(v.public_key, pk_want, 32) == 32, v.name);
+        ASSERT(from_hex(v.signature, sig_want, 64) == 64, v.name);
+        size_t len = from_hex(v.message, msg, sizeof(msg));
+        ASSERT(len != (size_t)-1, v.name);
+        nats_ed25519_public_key(pk, seed);
+        ASSERT(memcmp(pk, pk_want, 32) == 0, v.name);
+        nats_ed25519_sign(sig, seed, msg, len);
+        ASSERT(memcmp(sig, sig_want, 64) == 0, v.name);
+    }
+    PASS();
+}
+
+void test_same_as_libsodium() {
+    TEST("nats_ed25519: same bytes as libsodium, 1000 inputs");
+    ASSERT(sodium_init() >= 0, "sodium_init");
+    static uint8_t msg[1000];
+    for (size_t i = 0; i < 1000; i++) {
+        uint8_t seed[32], pk[32], sig[64], s_pk[32], s_sk[64], s_sig[64];
+        randombytes_buf(seed, sizeof(seed));
+        randombytes_buf(msg, i);
+        nats_ed25519_public_key(pk, seed);
+        nats_ed25519_sign(sig, seed, msg, i);
+        crypto_sign_seed_keypair(s_pk, s_sk, seed);
+        crypto_sign_detached(s_sig, NULL, msg, i, s_sk);
+        ASSERT(memcmp(pk, s_pk, 32) == 0, "public key");
+        ASSERT(memcmp(sig, s_sig, 64) == 0, "signature");
+    }
+    PASS();
+}
+
 int main() {
     printf("=== NATSNKeys Host Tests ===\n\n");
     fill_vectors();
+    test_rfc8032();
+    test_same_as_libsodium();
     test_decode_seed();
     test_bad_seeds();
     test_public_key();

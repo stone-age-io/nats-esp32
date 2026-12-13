@@ -17,11 +17,20 @@ test_parsers: test_parsers.cpp $(FAKE_HEADERS)
 test_headers: test_headers.cpp ../../include/espidf_nats/headers.h
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-test_nkeys: test_nkeys.cpp ../../include/espidf_nats/nkeys.h
-	$(CXX) $(CXXFLAGS) $< -o $@ -lsodium
+MONOCYPHER = $(wildcard ../../src/monocypher/*)
+
+nats_ed25519.o: ../../src/nats_ed25519.cpp $(MONOCYPHER)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+monocypher.o: ../../src/monocypher.cpp $(MONOCYPHER)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+# libsodium only to check our Ed25519 against; the library does not use it.
+test_nkeys: test_nkeys.cpp rfc8032_vectors.h nats_ed25519.o monocypher.o ../../include/espidf_nats/nkeys.h ../../include/espidf_nats/ed25519.h $(FAKE_HEADERS)
+	$(CXX) $(CXXFLAGS) $< nats_ed25519.o monocypher.o -o $@ -lsodium
 
 test_object: test_object.cpp ../../include/espidf_nats/object.h $(FAKE_HEADERS)
-	$(CXX) $(CXXFLAGS) $< -o $@ -lcjson -lsodium
+	$(CXX) $(CXXFLAGS) $< -o $@ -lcjson
 
 test: test_utils test_parsers test_headers test_nkeys test_object
 	@echo ""
@@ -43,4 +52,4 @@ test: test_utils test_parsers test_headers test_nkeys test_object
 	@echo "All tests complete."
 
 clean:
-	rm -f test_utils test_parsers test_headers test_nkeys test_object
+	rm -f test_utils test_parsers test_headers test_nkeys test_object nats_ed25519.o monocypher.o

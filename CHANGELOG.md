@@ -1,5 +1,35 @@
 # Changelog
 
+## 3.0.0 (unreleased)
+
+No libsodium. nats-esp32 now links into any ESP-IDF project, whatever
+crypto library that project brings: an ESPHome build with an encrypted
+`api:` (which brings `esphome/libsodium`) failed with "esphome__libsodium and
+espressif__libsodium are both added as project_managed_components".
+
+### Upgrading from 2.1
+
+- **`espressif/libsodium` is no longer a dependency, so `sodium.h` no longer
+  comes with this component.** It was public: whoever included
+  `nats_client.h` got `sodium.h` too. Code that calls libsodium itself must
+  now add it to its own manifest (`idf.py add-dependency espressif/libsodium`).
+  Nothing else changes: the API, the signatures and the seeds are the same
+  bytes as before.
+
+### Changed
+
+- **Ed25519 is a vendored Monocypher 4.0.2** (BSD-2-Clause or CC0), in
+  `src/monocypher/`, compiled as C++ in the namespace `nats_ed25519`, so it
+  links next to libsodium or another Monocypher. nkeys.h calls
+  `nats_ed25519_public_key()` and `nats_ed25519_sign()` (`ed25519.h`). The
+  component is no longer header-only: it has two small source files. Signatures are checked in
+  `tests/host/test_nkeys.cpp` against the RFC 8032 vectors, against Go's
+  nkeys, and against libsodium for 1000 random seeds and messages.
+- **`create_user_seed()` takes its bytes from `esp_fill_random()`**, which is
+  what libsodium did on ESP-IDF. The component now requires `esp_hw_support`.
+- **The Object Store's SHA-256 is mbedTLS** (PSA on mbedTLS 4), which ESP-IDF
+  runs on the chip's SHA engine, and its URL-safe base64 is in `object.h`.
+
 ## 2.1.0 (2026-12-12)
 
 New since 2.0.1: Object Store reads and firmware updates over NATS, ordered

@@ -8,14 +8,16 @@
  * An NKey is base32 (RFC 4648, no padding) of a prefix, a 32-byte Ed25519
  * key and a CRC16 (XMODEM, little-endian). A seed ("SU...") holds two prefix
  * bytes: the seed marker and the key type (U for a user). Signing is
- * Ed25519, done by libsodium, which ESP-IDF ships as a registry component.
+ * Ed25519 (ed25519.h, a vendored Monocypher).
  */
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#include <sodium.h>
+#include <esp_random.h>
+
+#include "ed25519.h"
 
 class NATSNKeys {
     static const uint8_t PREFIX_SEED = 18 << 3;  // 'S'
@@ -73,10 +75,10 @@ class NATSNKeys {
         return true;
     }
 
-    static bool ready() {
-        static bool done = false;
-        if (!done) done = sodium_init() >= 0;
-        return done;
+    // Zeroes key material. volatile, so the compiler cannot drop it.
+    static void wipe(void* p, size_t n) {
+        volatile uint8_t* v = (volatile uint8_t*)p;
+        while (n--) *v++ = 0;
     }
 
 public:
@@ -96,21 +98,20 @@ public:
         b[34] = (uint8_t)(crc & 0xFF);
         b[35] = (uint8_t)(crc >> 8);
         bool ok = base32_encode(b, sizeof(b), out, cap);
-        sodium_memzero(b, sizeof(b));
+        wipe(b, sizeof(b));
         return ok;
     }
 
     // A new user seed, as `nk -gen user` makes: 32 random bytes from
-    // libsodium, encoded. Its public key is public_key(out). On ESP-IDF the
-    // bytes come from esp_random(), which is a true RNG only while Wi-Fi or
-    // Bluetooth is on, or after bootloader_random_enable(): make a key after
-    // the radio is up. False if cap is under KEY_BUF_SIZE.
+    // esp_fill_random(), encoded. Its public key is public_key(out). The
+    // bytes are a true RNG only while Wi-Fi or Bluetooth is on, or after
+    // bootloader_random_enable(): make a key after the radio is up. False if
+    // cap is under KEY_BUF_SIZE.
     static bool create_user_seed(char* out, size_t cap) {
-        if (!ready()) return false;
         uint8_t raw[32];
-        randombytes_buf(raw, sizeof(raw));
+        esp_fill_random(raw, sizeof(raw));
         bool ok = encode_user_seed(raw, out, cap);
-        sodium_memzero(raw, sizeof(raw));
+        wipe(raw, sizeof(raw));
         return ok;
     }
 
@@ -121,7 +122,7 @@ public:
         uint8_t b[64];
         size_t n = 0;
         if (!base32_decode(seed, b, sizeof(b), &n) || n != 36) {
-            sodium_memzero(b, sizeof(b));
+            wipe(b, sizeof(b));
             return false;
         }
         uint16_t want = (uint16_t)(b[34] | (b[35] << 8));
@@ -130,18 +131,17 @@ public:
             if (public_prefix != NULL) *public_prefix = (uint8_t)(((b[0] & 7) << 5) | ((b[1] & 0xF8) >> 3));
             memcpy(raw, b + 2, 32);
         }
-        sodium_memzero(b, sizeof(b));
+        wipe(b, sizeof(b));
         return ok;
     }
 
     // The public key of a seed, as the server knows it ("U..."): 56 chars.
     static bool public_key(const char* seed, char* out, size_t cap) {
         uint8_t raw[32], prefix;
-        if (!ready() || !decode_seed(seed, raw, &prefix)) return false;
-        uint8_t pk[crypto_sign_PUBLICKEYBYTES], sk[crypto_sign_SECRETKEYBYTES];
-        crypto_sign_seed_keypair(pk, sk, raw);
-        sodium_memzero(raw, sizeof(raw));
-        sodium_memzero(sk, sizeof(sk));
+        if (!decode_seed(seed, raw, &prefix)) return false;
+        uint8_t pk[32];
+        nats_ed25519_public_key(pk, raw);
+        wipe(raw, sizeof(raw));
 
         uint8_t b[35];
         b[0] = prefix;
@@ -155,13 +155,10 @@ public:
     // Ed25519 signature of data with the seed's key.
     static bool sign(const char* seed, const uint8_t* data, size_t len, uint8_t sig[64]) {
         uint8_t raw[32], prefix;
-        if (!ready() || !decode_seed(seed, raw, &prefix)) return false;
-        uint8_t pk[crypto_sign_PUBLICKEYBYTES], sk[crypto_sign_SECRETKEYBYTES];
-        crypto_sign_seed_keypair(pk, sk, raw);
-        sodium_memzero(raw, sizeof(raw));
-        int r = crypto_sign_detached(sig, NULL, data, len, sk);
-        sodium_memzero(sk, sizeof(sk));
-        return r == 0;
+        if (!decode_seed(seed, raw, &prefix)) return false;
+        nats_ed25519_sign(sig, raw, data, len);
+        wipe(raw, sizeof(raw));
+        return true;
     }
 };
 

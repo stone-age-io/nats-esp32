@@ -19,7 +19,6 @@
 #include <map>
 #include <string>
 #include <cJSON.h>
-#include <sodium.h>
 
 /**
  * An object's info, as its meta message has it
@@ -66,16 +65,59 @@ namespace NATSObject {
         }
     }
 
-    // The name as its meta subject holds it: URL-safe base64, padded, as
-    // nats.go's base64.URLEncoding.
+    // URL-safe base64 (RFC 4648 section 5), padded, as nats.go's
+    // base64.URLEncoding.
+    inline std::string b64url_encode(const uint8_t* in, size_t n) {
+        static const char abc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        std::string out;
+        out.reserve((n + 2) / 3 * 4);
+        for (size_t i = 0; i < n; i += 3) {
+            uint32_t v = (uint32_t)in[i] << 16;
+            if (i + 1 < n) v |= (uint32_t)in[i + 1] << 8;
+            if (i + 2 < n) v |= in[i + 2];
+            out += abc[(v >> 18) & 63];
+            out += abc[(v >> 12) & 63];
+            out += i + 1 < n ? abc[(v >> 6) & 63] : '=';
+            out += i + 2 < n ? abc[v & 63] : '=';
+        }
+        return out;
+    }
+
+    // Decodes URL-safe base64, padded or not, into at most cap bytes.
+    // False for any other character, misplaced padding, a length no encoder
+    // writes, or more than cap bytes.
+    inline bool b64url_decode(const char* in, size_t len, uint8_t* out, size_t cap, size_t* out_len) {
+        if (len % 4 == 0 && len >= 2 && in[len - 1] == '=') len -= (in[len - 2] == '=') ? 2 : 1;
+        if (len % 4 == 1) return false;
+        uint32_t buf = 0;
+        int bits = 0;
+        size_t o = 0;
+        for (size_t i = 0; i < len; i++) {
+            char c = in[i];
+            int v;
+            if (c >= 'A' && c <= 'Z') v = c - 'A';
+            else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') v = c - '0' + 52;
+            else if (c == '-') v = 62;
+            else if (c == '_') v = 63;
+            else return false;
+            buf = (buf << 6) | (uint32_t)v;
+            bits += 6;
+            if (bits >= 8) {
+                if (o >= cap) return false;
+                out[o++] = (uint8_t)(buf >> (bits - 8));
+                bits -= 8;
+            }
+        }
+        if ((buf & ((1u << bits) - 1)) != 0) return false;  // bits no encoder leaves set
+        *out_len = o;
+        return true;
+    }
+
+    // The name as its meta subject holds it: URL-safe base64, padded.
     inline std::string encode_name(const char* name) {
         if (name == NULL) return "";
-        size_t len = strlen(name);
-        size_t out_len = sodium_base64_ENCODED_LEN(len, sodium_base64_VARIANT_URLSAFE);
-        std::string out(out_len, '\0');
-        sodium_bin2base64(&out[0], out_len, (const unsigned char*)name, len, sodium_base64_VARIANT_URLSAFE);
-        out.resize(strlen(out.c_str()));
-        return out;
+        return b64url_encode((const uint8_t*)name, strlen(name));
     }
 
     // The 32 bytes of a "SHA-256=<URL-safe base64>" digest, padded or not.
@@ -87,10 +129,7 @@ namespace NATSObject {
         const char* b64 = digest.c_str() + plen;
         size_t b64_len = digest.size() - plen;
         size_t bin_len = 0;
-        if (sodium_base642bin(out, 32, b64, b64_len, NULL, &bin_len, NULL, sodium_base64_VARIANT_URLSAFE) == 0 &&
-            bin_len == 32) return true;
-        return sodium_base642bin(out, 32, b64, b64_len, NULL, &bin_len, NULL,
-                                 sodium_base64_VARIANT_URLSAFE_NO_PADDING) == 0 && bin_len == 32;
+        return b64url_decode(b64, b64_len, out, 32, &bin_len) && bin_len == 32;
     }
 
     // Reads a meta message. False if it is not an object's info.

@@ -38,6 +38,30 @@ void test_decode_digest() {
     ASSERT(!NATSObject::decode_digest("MD5=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU=", out), "other digest");
     ASSERT(!NATSObject::decode_digest("SHA-256=YWI=", out), "too short");
     ASSERT(!NATSObject::decode_digest("SHA-256=", out), "empty");
+    ASSERT(!NATSObject::decode_digest("SHA-256=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", out), "standard alphabet");
+    ASSERT(!NATSObject::decode_digest("SHA-256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFV=", out), "stray low bits");
+    ASSERT(!NATSObject::decode_digest("SHA-256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuF=U", out), "padding inside");
+    PASS();
+}
+
+void test_b64url_round_trip() {
+    TEST("b64url: every length 0..40 decodes back, padded or not");
+    uint8_t in[40], out[40];
+    for (size_t n = 0; n <= sizeof(in); n++) {
+        for (size_t i = 0; i < n; i++) in[i] = (uint8_t)(i * 97 + n * 31 + 7);
+        std::string padded = NATSObject::b64url_encode(in, n);
+        ASSERT(padded.size() == (n + 2) / 3 * 4, "padded length");
+        std::string bare = padded.substr(0, padded.find('='));
+        for (const std::string& e : {padded, bare}) {
+            size_t len = 0;
+            memset(out, 0, sizeof(out));
+            ASSERT(NATSObject::b64url_decode(e.c_str(), e.size(), out, sizeof(out), &len), "decodes");
+            ASSERT(len == n && memcmp(in, out, n) == 0, "same bytes");
+        }
+    }
+    size_t len = 0;
+    ASSERT(!NATSObject::b64url_decode("YWJj", 4, out, 2, &len), "more than cap");
+    ASSERT(!NATSObject::b64url_decode("Y", 1, out, sizeof(out), &len), "one char");
     PASS();
 }
 
@@ -72,6 +96,7 @@ int main() {
     printf("=== NATSObject Host Tests ===\n\n");
     test_encode_name();
     test_decode_digest();
+    test_b64url_round_trip();
     test_parse_info();
     test_parse_info_link_and_deleted();
     printf("\nResults: %d passed, %d failed\n", tests_passed, tests_failed);

@@ -23,6 +23,11 @@
 #include <mbedtls/x509_crt.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+#include <mbedtls/sha256.h>
+#else
+#include <psa/crypto.h>
+#endif
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -871,7 +876,7 @@ class NATS {
          * Set authentication configuration. Strings are copied.
          *
          * For NKey auth give the seed: the client derives the public key and
-         * signs the server's nonce itself (Ed25519, libsodium). For a .creds
+         * signs the server's nonce itself (Ed25519, nkeys.h). For a .creds
          * file, set_creds() is simpler.
          *
          * Safe to call at any time, from any task, including while the client
@@ -4048,13 +4053,48 @@ class NATS {
 
         // ==================== Object Store reads ====================
 
+        // SHA-256 of an object as it comes, with mbedTLS, which ESP-IDF runs
+        // on the chip's SHA engine. mbedTLS 4 (ESP-IDF 6.0) offers it only
+        // through PSA. A failure gives a digest of zeros: the object then
+        // fails its check.
+        class Sha256 {
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+            mbedtls_sha256_context ctx;
+        public:
+            Sha256() { mbedtls_sha256_init(&ctx); }
+            ~Sha256() { mbedtls_sha256_free(&ctx); }
+            void start() { mbedtls_sha256_starts(&ctx, 0); }
+            void update(const uint8_t* p, size_t n) { mbedtls_sha256_update(&ctx, p, n); }
+            void finish(uint8_t out[32]) {
+                if (mbedtls_sha256_finish(&ctx, out) != 0) memset(out, 0, 32);
+            }
+#else
+            psa_hash_operation_t op = psa_hash_operation_init();
+        public:
+            Sha256() {}
+            ~Sha256() { psa_hash_abort(&op); }
+            void start() {
+                psa_hash_abort(&op);
+                psa_crypto_init();
+                psa_hash_setup(&op, PSA_ALG_SHA_256);
+            }
+            void update(const uint8_t* p, size_t n) { psa_hash_update(&op, p, n); }
+            void finish(uint8_t out[32]) {
+                size_t n = 0;
+                if (psa_hash_finish(&op, out, 32, &n) != PSA_SUCCESS || n != 32) memset(out, 0, 32);
+            }
+#endif
+            Sha256(const Sha256&) = delete;
+            Sha256& operator=(const Sha256&) = delete;
+        };
+
         // One obj_get(), shared by its callbacks.
         struct ObjRead {
             std::function<bool(const nats_obj_info_t&)> on_info;
             std::function<bool(const uint8_t*, size_t)> on_chunk;
             std::function<void(nats_obj_result_t, const char*)> on_done;
             nats_obj_info_t info;
-            crypto_hash_sha256_state sha;
+            Sha256 sha;
             uint64_t bytes = 0;
             uint32_t chunks = 0;
             int id = -1;               // the chunks' consumer
@@ -4118,7 +4158,7 @@ class NATS {
                 obj_finish(st, info.size == 0 && info.chunks == 0 ? NATS_OBJ_OK : NATS_OBJ_CORRUPT, "empty");
                 return;
             }
-            crypto_hash_sha256_init(&st->sha);
+            st->sha.start();
             std::string stream = "OBJ_" + bucket;
             std::string chunks = "$O." + bucket + ".C." + info.nuid;
             // One chunk a pull, at most max_bytes: a bigger chunk is refused
@@ -4144,7 +4184,7 @@ class NATS {
                 obj_finish(st, NATS_OBJ_CORRUPT, "more data than its info says");
                 return;
             }
-            crypto_hash_sha256_update(&st->sha, (const unsigned char*)e.data, len);
+            st->sha.update((const uint8_t*)e.data, len);
             st->bytes += len;
             st->chunks++;
             if (!st->on_chunk((const uint8_t*)e.data, len)) {
@@ -4157,13 +4197,15 @@ class NATS {
                 return;
             }
             uint8_t got[32], want[32];
-            crypto_hash_sha256_final(&st->sha, got);
+            st->sha.finish(got);
             if (!st->info.digest.empty()) {
                 if (!NATSObject::decode_digest(st->info.digest, want)) {
                     obj_finish(st, NATS_OBJ_CORRUPT, "unreadable digest");
                     return;
                 }
-                if (sodium_memcmp(got, want, 32) != 0) {
+                uint8_t diff = 0;
+                for (int i = 0; i < 32; i++) diff |= (uint8_t)(got[i] ^ want[i]);
+                if (diff != 0) {
                     obj_finish(st, NATS_OBJ_CORRUPT, "digest mismatch");
                     return;
                 }

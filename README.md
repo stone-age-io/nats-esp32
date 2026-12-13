@@ -14,7 +14,9 @@ An ESP-IDF and FreeRTOS C++ client for [NATS](https://nats.io).
 
 ## Features
 
-A header-only C++ ESP-IDF component, for any ESP32 with Wi-Fi or Ethernet.
+A C++ ESP-IDF component, for any ESP32 with Wi-Fi or Ethernet: headers, and
+two small source files for Ed25519. It brings no libsodium, so it links into any
+project, an ESPHome build with an encrypted `api:` included.
 
 Each feature is one of:
 
@@ -562,7 +564,8 @@ nats.set_auth(&a);
 ```
 
 The client derives the public key and signs the server's nonce itself
-(Ed25519, with libsodium from the component registry). Strings are copied.
+(Ed25519, with a vendored Monocypher: `src/monocypher/README.md`). Strings
+are copied.
 
 A device can also make its own seed, so that the private key never leaves
 it. It sends the public key to whatever signs its JWT, then builds the
