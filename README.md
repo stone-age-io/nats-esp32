@@ -62,6 +62,7 @@ ESP32-C6, ESP-IDF 6.0.
 | DNS hostnames; TLS checks the certificate against the name | Tested | `TestDNSHostname` |
 | The client runs its own task: reads, PINGs, reconnects and callbacks, while the application publishes from another; only the client task closes a connection | Tested | every scenario: the puppet never drives the client; `TestPublishWhileLinkResets` |
 | `.creds` file (JWT and NKey seed), signed on the device; a JWT over 2.5 KB | Tested | `TestCredsFile`, `TestLargeJWT`, `tests/host/test_nkeys.cpp` |
+| A user NKey seed made on the device (`NATSNKeys::create_user_seed`), encoded as Go's `nkeys` encodes it | Unit tested | `tests/host/test_nkeys.cpp` |
 | NKey seed alone; an unknown seed refused | Tested | `TestNKeySeed` |
 | Revoked user: auth disconnect, credential replaced with `set_creds`, reconnect | Tested | `TestCredentialReplaced` |
 | Token authentication | Tested | `TestToken` |
@@ -563,8 +564,22 @@ nats.set_auth(&a);
 The client derives the public key and signs the server's nonce itself
 (Ed25519, with libsodium from the component registry). Strings are copied.
 
-Both can be called while the client runs. When the server expires or
-revokes the credential, `on_disconnect` gets `NATS_DISCONNECT_AUTH` with the
+A device can also make its own seed, so that the private key never leaves
+it. It sends the public key to whatever signs its JWT, then builds the
+`.creds` from the JWT that comes back and its seed:
+
+```c
+char seed[NATSNKeys::KEY_BUF_SIZE], pub[NATSNKeys::KEY_BUF_SIZE];
+NATSNKeys::create_user_seed(seed, sizeof(seed));  // "SU...": keep it, e.g. in NVS
+NATSNKeys::public_key(seed, pub, sizeof(pub));    // "U...": send this one
+```
+
+The bytes come from `esp_random()`, which is a true RNG only while Wi-Fi or
+Bluetooth is on, or after `bootloader_random_enable()`. Make the key after the
+radio is up.
+
+Both `set_creds()` and `set_auth()` can be called while the client runs. When
+the server expires or revokes the credential, `on_disconnect` gets `NATS_DISCONNECT_AUTH` with the
 server's text, the client keeps retrying, and the next attempt after
 `set_creds()` uses the new one: a device recovers without a restart.
 

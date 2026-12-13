@@ -4,6 +4,15 @@
 
 ### Added
 
+- **`NATSNKeys::create_user_seed()` makes a user NKey seed on the device**, as
+  `nk -gen user` does: 32 random bytes from libsodium, encoded. Its public key
+  is `NATSNKeys::public_key()`. A device that holds its own key sends only the
+  public key to whoever signs its JWT, and the seed never leaves it.
+  **`encode_user_seed()`** encodes 32 bytes the caller already has, and
+  `NATSNKeys::KEY_BUF_SIZE` (59) holds either result. Tested against Go's
+  `nkeys` in `tests/host/test_nkeys.cpp`. On ESP-IDF the bytes come from
+  `esp_random()`: make a key after Wi-Fi or Bluetooth is up.
+
 - **`kv_create()` and `kv_update()` write only if no one else did.**
   `kv_create` puts a value only if the key has none (never set, deleted or
   purged); `kv_update` only if the key's last revision is the one given. A

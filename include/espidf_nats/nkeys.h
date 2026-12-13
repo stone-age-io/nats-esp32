@@ -3,7 +3,7 @@
 
 /**
  * @file nkeys.h
- * @brief NATS NKeys: decode a seed, derive its public key, sign a nonce
+ * @brief NATS NKeys: make or decode a seed, derive its public key, sign a nonce
  *
  * An NKey is base32 (RFC 4648, no padding) of a prefix, a 32-byte Ed25519
  * key and a CRC16 (XMODEM, little-endian). A seed ("SU...") holds two prefix
@@ -19,6 +19,7 @@
 
 class NATSNKeys {
     static const uint8_t PREFIX_SEED = 18 << 3;  // 'S'
+    static const uint8_t PREFIX_USER = 20 << 3;  // 'U'
 
     static uint16_t crc16(const uint8_t* p, size_t n) {
         uint16_t crc = 0;
@@ -79,6 +80,40 @@ class NATSNKeys {
     }
 
 public:
+    /** Room for an encoded seed or public key: 58 or 56 chars, and the NUL. */
+    static const size_t KEY_BUF_SIZE = 59;
+
+    // A user seed ("SU...", 58 chars) for the 32-byte Ed25519 seed raw, as
+    // Go's nkeys.EncodeSeed(PrefixByteUser, raw) writes it. False if cap is
+    // under KEY_BUF_SIZE.
+    static bool encode_user_seed(const uint8_t raw[32], char* out, size_t cap) {
+        if (raw == NULL || out == NULL || cap < KEY_BUF_SIZE) return false;
+        uint8_t b[36];
+        b[0] = (uint8_t)(PREFIX_SEED | (PREFIX_USER >> 5));
+        b[1] = (uint8_t)((PREFIX_USER & 31) << 3);
+        memcpy(b + 2, raw, 32);
+        uint16_t crc = crc16(b, 34);
+        b[34] = (uint8_t)(crc & 0xFF);
+        b[35] = (uint8_t)(crc >> 8);
+        bool ok = base32_encode(b, sizeof(b), out, cap);
+        sodium_memzero(b, sizeof(b));
+        return ok;
+    }
+
+    // A new user seed, as `nk -gen user` makes: 32 random bytes from
+    // libsodium, encoded. Its public key is public_key(out). On ESP-IDF the
+    // bytes come from esp_random(), which is a true RNG only while Wi-Fi or
+    // Bluetooth is on, or after bootloader_random_enable(): make a key after
+    // the radio is up. False if cap is under KEY_BUF_SIZE.
+    static bool create_user_seed(char* out, size_t cap) {
+        if (!ready()) return false;
+        uint8_t raw[32];
+        randombytes_buf(raw, sizeof(raw));
+        bool ok = encode_user_seed(raw, out, cap);
+        sodium_memzero(raw, sizeof(raw));
+        return ok;
+    }
+
     // The 32-byte Ed25519 seed in an encoded NKey seed, and the prefix byte
     // of its public key (e.g. 'U' << 3 encoded, for a user). Checks the CRC.
     static bool decode_seed(const char* seed, uint8_t raw[32], uint8_t* public_prefix) {
