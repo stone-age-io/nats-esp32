@@ -20,6 +20,11 @@
 - **`NATSParsers::api_err_code()`**: the `err_code` of a JetStream error, which
   names it more exactly than `code`.
 
+- **`consume()` pulls from a durable consumer without end**, as nats.go's
+  `Consume()` does: up to `batch` messages asked for, more when half have
+  come, expired pulls renewed, and a fresh pull after a reconnect, a silent
+  pull or an error, so a consumer made again is picked up. The handler acks
+  each message. `consume_stop()` ends it.
 - **`ordered_consume()` reads a stream in order**, as nats.go's ordered
   consumer does: each message once, with its stream sequence, across
   reconnects, gaps and silent pulls, by making a new consumer after the last

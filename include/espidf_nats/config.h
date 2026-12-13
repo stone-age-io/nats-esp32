@@ -68,27 +68,28 @@
 #define NATS_MAX_SUBSCRIPTIONS 1024     // Max active subscriptions
 #define NATS_SID_REUSE_DELAY 32         // Freed sids waiting before one is reused
 
-// ordered_consume() and kv_mirror(): pull consumers, as nats.go's ordered
-// consumer is. Each pull asks for BATCH messages and lasts EXPIRES; the next
-// one goes out when half the messages asked for have come. The server sends
-// an idle heartbeat every HEARTBEAT while a pull waits; two missed make a new
-// consumer. CREATE_TIMEOUT: how long to wait for one to be made. RETRY: how
-// long before a failed one is tried again. INACTIVE: how long the server
-// keeps one nobody pulls from.
-#ifndef NATS_ORDERED_BATCH
-#define NATS_ORDERED_BATCH 64
+// consume(), ordered_consume() and kv_mirror() pull, as nats.go's Consume()
+// does. Each pull asks for BATCH messages (consume() can ask for fewer) and
+// lasts EXPIRES; the next one goes out when half the messages asked for have
+// come. The server sends an idle heartbeat every HEARTBEAT while a pull
+// waits; two missed start a fresh pull. RETRY: how long after an error before
+// pulling, or making an ordered consumer, again.
+#ifndef NATS_PULL_BATCH
+#define NATS_PULL_BATCH 64
 #endif
-#ifndef NATS_ORDERED_EXPIRES_MS
-#define NATS_ORDERED_EXPIRES_MS 30000UL
+#ifndef NATS_PULL_EXPIRES_MS
+#define NATS_PULL_EXPIRES_MS 30000UL
 #endif
-#ifndef NATS_ORDERED_HEARTBEAT_MS
-#define NATS_ORDERED_HEARTBEAT_MS 5000UL
+#ifndef NATS_PULL_HEARTBEAT_MS
+#define NATS_PULL_HEARTBEAT_MS 5000UL
 #endif
+#ifndef NATS_PULL_RETRY_MS
+#define NATS_PULL_RETRY_MS 2000UL
+#endif
+// ordered_consume(): how long to wait for its consumer to be made, and how
+// long the server keeps one nobody pulls from.
 #ifndef NATS_ORDERED_CREATE_TIMEOUT_MS
 #define NATS_ORDERED_CREATE_TIMEOUT_MS 5000UL
-#endif
-#ifndef NATS_ORDERED_RETRY_MS
-#define NATS_ORDERED_RETRY_MS 2000UL
 #endif
 #ifndef NATS_ORDERED_INACTIVE_MS
 #define NATS_ORDERED_INACTIVE_MS 120000UL

@@ -688,6 +688,31 @@ nats.jetstream_fetch(
 
 A fetch ends at its last message, at a status message (404 when `no_wait` finds nothing, 408 when `expires` runs out), or at the timeout, whichever comes first. Then its subscription is freed, so polling with a fetch in a loop is fine. Idle heartbeats are not passed to the callback.
 
+#### Consuming Without End
+
+`consume` pulls from a consumer without end, as nats.go's `Consume()` does,
+so there is no fetch loop to write. It keeps up to `batch` messages asked for
+and asks for more when half have come; expired pulls are renewed, and a
+reconnect, a silent pull or an error (the consumer deleted, say) starts a
+fresh one, so a consumer an admin makes again is picked up.
+
+```c
+int id = nats.consume("ORDERS", "order-processor",
+    [](NATS::msg e) {
+        handle_order(e.data, e.size);
+        nats.jetstream_ack(e.reply);   // or nak, term, in_progress
+    },
+    8);                                // batch; 0 for NATS_PULL_BATCH (64)
+
+nats.consume_stop(id);
+```
+
+Messages waiting on the device count against the consumer's AckWait, so give
+a slow handler a small batch. The device's role must allow publishing to
+`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, and receiving on its inbox
+prefix. After `consume_stop`, messages already pulled and not delivered come
+again after AckWait.
+
 ### Ordered Consumers
 
 `ordered_consume` reads a stream in order, as nats.go's ordered consumer does:
@@ -715,12 +740,12 @@ or `NATS_DELIVER_LAST_PER_SUBJECT`, unless a sequence to start after is given.
 The filter is a subject pattern, or `NULL` for the whole stream.
 
 It is an ephemeral pull consumer with no acks, kept in memory, which the
-server removes two minutes after the device stops pulling. It pulls
-`NATS_ORDERED_BATCH` messages at a time, and pulls again when half have come,
-so the device never has more than that on its way. The device's role must
-allow publishing to `$JS.API.CONSUMER.CREATE.<stream>.>` and
+server removes two minutes after the device stops pulling. It pulls as
+`consume` does, `NATS_PULL_BATCH` messages at a time, so the device never has
+more than that on its way. The device's role must allow publishing to
+`$JS.API.CONSUMER.CREATE.<stream>.>` and
 `$JS.API.CONSUMER.MSG.NEXT.<stream>.>`, and receiving on its inbox prefix. The
-timings are in `config.h` (`NATS_ORDERED_*`).
+timings are in `config.h` (`NATS_PULL_*` and `NATS_ORDERED_*`).
 
 ## Key-Value Store
 

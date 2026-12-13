@@ -1760,3 +1760,113 @@ func TestOrderedConsume(t *testing.T) {
 	want(155, "while down")
 	d.event("synced", 10*time.Second)
 }
+
+// consume() pulls from a durable consumer without end: across several
+// pulls, past one that expired, a nak's redelivery, the consumer deleted and
+// made again, and a reconnect. Stopped, it gets nothing more.
+func TestConsume(t *testing.T) {
+	s, js := startJetStream(t)
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "WORK", Subjects: []string{"work.>"}, Storage: nats.MemoryStorage}); err != nil {
+		t.Fatal(err)
+	}
+	durable := func(policy nats.DeliverPolicy) {
+		t.Helper()
+		if _, err := js.AddConsumer("WORK", &nats.ConsumerConfig{Durable: "dev", AckPolicy: nats.AckExplicitPolicy,
+			AckWait: time.Minute, DeliverPolicy: policy}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pub := func(data string) {
+		t.Helper()
+		if _, err := js.Publish("work.job", []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	durable(nats.DeliverAllPolicy)
+	for i := 1; i <= 30; i++ {
+		pub(fmt.Sprintf("j%d", i))
+	}
+
+	px := startProxy(t, s)
+	d := bootDevice(t)
+	d.checkSockets()
+	d.must(px.connectArgs())
+
+	// next is the next message's data and ack subject.
+	next := func() (string, string) {
+		t.Helper()
+		f := strings.Fields(d.event("msg ", 15*time.Second))
+		if len(f) < 5 || f[3] == "-" {
+			t.Fatalf("a message without an ack subject: %v", f)
+		}
+		return unb64(t, f[4]), f[3]
+	}
+	settled := func() {
+		t.Helper()
+		d.must("flush")
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			ci, err := js.ConsumerInfo("WORK", "dev")
+			if err == nil && ci.NumAckPending == 0 && ci.NumPending == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("consumer: %+v, %v", ci, err)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	// Batches of 8: four pulls at least.
+	d.must("consume WORK dev 8")
+	for i := 1; i <= 30; i++ {
+		data, ack := next()
+		if data != fmt.Sprintf("j%d", i) {
+			t.Fatalf("got %q, want j%d", data, i)
+		}
+		d.must("ack " + ack)
+	}
+	settled()
+
+	// Idle past a pull's expiry (5 s in the puppet); a nak comes back.
+	time.Sleep(7 * time.Second)
+	pub("late")
+	data, ack := next()
+	if data != "late" {
+		t.Fatalf("after the expiry, got %q", data)
+	}
+	d.must("nak " + ack)
+	if data, ack = next(); data != "late" {
+		t.Fatalf("after a nak, got %q", data)
+	}
+	d.must("ack " + ack)
+	settled()
+
+	// The consumer deleted and made again: pulls find it.
+	if err := js.DeleteConsumer("WORK", "dev"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * time.Second)
+	durable(nats.DeliverNewPolicy)
+	pub("remade")
+	if data, ack = next(); data != "remade" {
+		t.Fatalf("after the consumer was made again, got %q", data)
+	}
+	d.must("ack " + ack)
+	d.must("flush") // the ack reaches the server before the link is cut
+
+	// A reconnect.
+	px.reset()
+	d.event("disconnected", 15*time.Second)
+	d.event("connected", 30*time.Second)
+	pub("reconnected")
+	if data, ack = next(); data != "reconnected" {
+		t.Fatalf("after a reconnect, got %q", data)
+	}
+	d.must("ack " + ack)
+	settled()
+
+	d.must("consumestop 0")
+	pub("unseen")
+	d.noEvent("msg ", 3*time.Second)
+}

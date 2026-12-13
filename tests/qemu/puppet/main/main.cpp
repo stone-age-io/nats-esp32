@@ -54,6 +54,8 @@
 //   oconsume <stream> <filter or -> all|last|new|lastper [start after]
 //                                       -> @ok <id>, then an omsg event per message, synced when caught up
 //   oconsumestop <id>
+//   consume <stream> <consumer> [batch] -> @ok <id>, then a msg event each
+//   consumestop <id>
 //   stat                                -> @ok heap_free=<n> sockets=<n>
 //
 // Replies (lines starting with @, everything else is log output):
@@ -71,8 +73,8 @@
 //   @event synced
 
 // Short pulls, so the tests see them expire and the next one go out.
-#define NATS_ORDERED_EXPIRES_MS 5000UL
-#define NATS_ORDERED_HEARTBEAT_MS 2000UL
+#define NATS_PULL_EXPIRES_MS 5000UL
+#define NATS_PULL_HEARTBEAT_MS 2000UL
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -655,6 +657,16 @@ static void cmd_oconsume(char* args) {
     else out("@ok %d", id);
 }
 
+static void cmd_consume(char* args) {
+    char* stream = strtok(args, " ");
+    char* consumer = strtok(NULL, " ");
+    char* batch = strtok(NULL, " ");
+    if (nats == NULL || stream == NULL || consumer == NULL) { out("@err usage"); return; }
+    int id = nats->consume(stream, consumer, on_msg, batch != NULL ? atoi(batch) : 0);
+    if (id < 0) out("@err consume %s", nats->last_error_string());
+    else out("@ok %d", id);
+}
+
 static void cmd_ack(const char* kind, char* args) {
     char* subject = strtok(args, " ");
     if (nats == NULL || subject == NULL) { out("@err usage"); return; }
@@ -788,6 +800,12 @@ static void handle(char* line) {
     else if (strcmp(line, "kvwatch") == 0) cmd_kvwatch(args);
     else if (strcmp(line, "kvmirror") == 0) cmd_kvmirror(args);
     else if (strcmp(line, "oconsume") == 0) cmd_oconsume(args);
+    else if (strcmp(line, "consume") == 0) cmd_consume(args);
+    else if (strcmp(line, "consumestop") == 0) {
+        if (nats == NULL) { out("@err usage"); return; }
+        nats->consume_stop(atoi(args));
+        out("@ok");
+    }
     else if (strcmp(line, "oconsumestop") == 0) {
         if (nats == NULL) { out("@err usage"); return; }
         nats->ordered_consume_stop(atoi(args));

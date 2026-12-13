@@ -252,10 +252,13 @@ class NATS {
 
         char js_api[64] = "$JS.API";     // see set_jetstream_domain()
         char inbox_prefix[64] = NATS_INBOX_PREFIX;  // ends with a dot; see set_inbox_prefix()
-        // An ordered_consume(): a pull consumer on a stream, made again from
-        // the last sequence it delivered whenever it may have missed one.
-        // Guarded by mutex; callbacks run without it.
-        struct OrderedConsumer {
+        // A consume() of a durable consumer, or an ordered_consume(): an
+        // ephemeral one, made again from the last sequence it delivered
+        // whenever it may have missed one. Guarded by mutex; callbacks run
+        // without it.
+        struct PullConsumer {
+            bool ordered;              // an ordered_consume()
+            int batch;                 // messages a pull asks for
             std::string stream;
             std::string filter;        // "" for the whole stream
             nats_deliver_policy_t deliver;
@@ -274,7 +277,7 @@ class NATS {
             unsigned long restart_at = 0;  // millis when to make a consumer; 0: none due
             unsigned long last_seen = 0;   // millis of the last message, status or pull
         };
-        std::vector<OrderedConsumer*> ordered;
+        std::vector<PullConsumer*> pulls;
 
         bool awaiting_connect_pong = false;  // CONNECT and PING sent, no PONG yet
         bool has_connected = false;  // once true, each connect is a reconnection
@@ -604,8 +607,8 @@ class NATS {
                         subs[i] = NULL;
                     }
                 }
-                for (OrderedConsumer* o : ordered) delete o;
-                ordered.clear();
+                for (PullConsumer* o : pulls) delete o;
+                pulls.clear();
 
                 // Clean up pending messages
                 while (!pending_messages.empty()) {
@@ -1958,7 +1961,7 @@ class NATS {
                     awaiting_connect_pong = false;
                     connected = true;
                     restore_subscriptions();
-                    restart_ordered();
+                    restart_pulls();
                     if (on_connect) on_connect();
                     send_pending_messages();
                 } else {
@@ -3704,11 +3707,13 @@ class NATS {
                 last_error_code = NATS_ERR_INVALID_SUBJECT;
                 return -1;
             }
-            OrderedConsumer* o = new OrderedConsumer();
+            PullConsumer* o = new PullConsumer();
             if (o == NULL) {
                 last_error_code = NATS_ERR_OUT_OF_MEMORY;
                 return -1;
             }
+            o->ordered = true;
+            o->batch = NATS_PULL_BATCH;
             o->stream = stream;
             o->filter = filter_subject != NULL ? filter_subject : "";
             o->deliver = deliver;
@@ -3719,17 +3724,68 @@ class NATS {
 
             xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
             if (connected) o->restart_at = NATSUtil::millis() | 1;  // the next turn starts it
-            ordered.push_back(o);
-            int id = (int)ordered.size() - 1;
+            pulls.push_back(o);
+            int id = (int)pulls.size() - 1;
             xSemaphoreGiveRecursive(mutex);
             return id;
         }
 
         // Ends an ordered_consume(). Its callbacks are not called again.
-        void ordered_consume_stop(int id) {
+        void ordered_consume_stop(int id) { consume_stop(id); }
+
+        // Pulls from a consumer an admin made on the server, without end, as
+        // nats.go's Consume() does: on_msg gets each message, to settle with
+        // jetstream_ack(e.reply), or nak, term or in_progress. It keeps up to
+        // batch messages asked for (0: NATS_PULL_BATCH) and asks for more
+        // when half have come. A pull that expires is renewed. A reconnect, a
+        // pull gone silent, or an error (the consumer deleted, say) starts a
+        // fresh pull, after NATS_PULL_RETRY_MS for an error, so a consumer
+        // made again is picked up.
+        //
+        // Messages waiting on the device count against the consumer's
+        // AckWait: give a slow handler a small batch.
+        //
+        // The device's role must allow publishing to
+        // $JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>, and receiving on
+        // its inbox prefix. Works connected or not: it starts on connecting.
+        // Callbacks run on the client task. Returns an id for
+        // consume_stop(), or -1.
+        int consume(const char* stream, const char* consumer, sub_cb on_msg, int batch = 0) {
+            if (stream == NULL || stream[0] == '\0' || strpbrk(stream, ".*> \t\r\n") != NULL ||
+                consumer == NULL || consumer[0] == '\0' || strpbrk(consumer, ".*> \t\r\n") != NULL ||
+                !on_msg || batch < 0) {
+                last_error_code = NATS_ERR_INVALID_ARG;
+                return -1;
+            }
+            PullConsumer* o = new PullConsumer();
+            if (o == NULL) {
+                last_error_code = NATS_ERR_OUT_OF_MEMORY;
+                return -1;
+            }
+            o->ordered = false;
+            o->batch = batch > 0 ? batch : NATS_PULL_BATCH;
+            o->stream = stream;
+            o->name = consumer;
+            o->deliver = NATS_DELIVER_ALL;
+            o->on_msg = [on_msg](const nats_msg_t& m, uint64_t) { on_msg(m); };
+            o->seq = 0;
+            o->resume = false;
+
             xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            if (id >= 0 && (size_t)id < ordered.size() && !ordered[id]->stopped) {
-                OrderedConsumer* o = ordered[id];
+            if (connected) o->restart_at = NATSUtil::millis() | 1;  // the next turn starts it
+            pulls.push_back(o);
+            int id = (int)pulls.size() - 1;
+            xSemaphoreGiveRecursive(mutex);
+            return id;
+        }
+
+        // Ends a consume() or ordered_consume(). Its callbacks are not called
+        // again. Messages a consume() pulled and did not get are not acked:
+        // the server sends them again after the consumer's AckWait.
+        void consume_stop(int id) {
+            xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
+            if (id >= 0 && (size_t)id < pulls.size() && !pulls[id]->stopped) {
+                PullConsumer* o = pulls[id];
                 o->stopped = true;
                 o->generation++;
                 o->restart_at = 0;
@@ -3932,13 +3988,14 @@ class NATS {
     private:
         // ==================== Ordered consumers ====================
 
-        // After a (re)connect, each ordered consumer makes a fresh consumer
-        // from the last sequence it delivered: the one it had may have sent
-        // what was never read, or be gone with a restarted server.
-        void restart_ordered() {
+        // After a (re)connect, each consume() pulls again on a fresh inbox,
+        // and each ordered consumer makes a fresh consumer from the last
+        // sequence it delivered: the one it had may have sent what was never
+        // read, or be gone with a restarted server.
+        void restart_pulls() {
             xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
             unsigned long now = NATSUtil::millis() | 1;
-            for (OrderedConsumer* o : ordered) {
+            for (PullConsumer* o : pulls) {
                 if (!o->stopped) o->restart_at = now;
             }
             xSemaphoreGiveRecursive(mutex);
@@ -3947,19 +4004,19 @@ class NATS {
         // Starts the restarts that are due, and restarts a consumer whose
         // pull has gone silent: no message, status or heartbeat for two
         // heartbeat intervals.
-        void process_ordered() {
+        void process_pulls() {
             if (!connected) return;
             unsigned long now = NATSUtil::millis();
             xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            for (size_t i = 0; i < ordered.size(); i++) {
-                OrderedConsumer* o = ordered[i];
+            for (size_t i = 0; i < pulls.size(); i++) {
+                PullConsumer* o = pulls[i];
                 if (o->stopped) continue;
                 if (o->restart_at != 0) {
-                    if ((long)(now - o->restart_at) >= 0) start_ordered(i);
-                } else if (o->sid >= 0 && o->pending > 0 && now - o->last_seen > 2UL * NATS_ORDERED_HEARTBEAT_MS) {
-                    ESP_LOGW(tag, "Ordered consumer on %s: pull silent; restarting after %llu",
-                             o->stream.c_str(), (unsigned long long)o->seq);
-                    start_ordered(i);
+                    if ((long)(now - o->restart_at) >= 0) start_pull(i);
+                } else if (o->sid >= 0 && o->pending > 0 && now - o->last_seen > 2UL * NATS_PULL_HEARTBEAT_MS) {
+                    ESP_LOGW(tag, "Consumer %s on %s: pull silent; starting again",
+                             o->name.c_str(), o->stream.c_str());
+                    start_pull(i);
                 }
             }
             xSemaphoreGiveRecursive(mutex);
@@ -3967,15 +4024,15 @@ class NATS {
 
         // Called with mutex held. Restarting from a callback: the next turn
         // makes the consumer, and the old one's deliveries are dropped now.
-        void restart_ordered_soon(OrderedConsumer* o, unsigned long delay_ms) {
+        void restart_pull_soon(PullConsumer* o, unsigned long delay_ms) {
             o->generation++;
             o->restart_at = (NATSUtil::millis() + delay_ms) | 1;
         }
 
         // Makes the consumer: a fresh inbox, then a create request. Called
         // with mutex held.
-        void start_ordered(size_t id) {
-            OrderedConsumer* o = ordered[id];
+        void start_pull(size_t id) {
+            PullConsumer* o = pulls[id];
             o->restart_at = 0;
             o->generation++;
             o->consumer_seq = 0;
@@ -3988,21 +4045,25 @@ class NATS {
 
             char* inbox = generate_inbox_subject();
             if (inbox == NULL) {
-                restart_ordered_soon(o, NATS_ORDERED_RETRY_MS);
+                restart_pull_soon(o, NATS_PULL_RETRY_MS);
                 return;
             }
             o->inbox = inbox;
             free(inbox);
-            int sid = sub_internal(o->inbox.c_str(), [this, id, gen](nats_msg_t e) { ordered_delivery(id, gen, e); },
+            int sid = sub_internal(o->inbox.c_str(), [this, id, gen](nats_msg_t e) { pull_delivery(id, gen, e); },
                                    NULL, 0, 0, nullptr, false);
             if (sid < 0) {
-                restart_ordered_soon(o, NATS_ORDERED_RETRY_MS);
+                restart_pull_soon(o, NATS_PULL_RETRY_MS);
                 return;
             }
             // Not a request's inbox: a pull that ends with a 408 does not end it.
             subs[sid]->inbox = false;
             subs[sid]->heartbeats = true;
             o->sid = sid;
+            if (!o->ordered) {  // the consumer exists: pull from it
+                pull_more(o);
+                return;
+            }
 
             // The consumer nats.go's ordered consumer makes.
             char name[23];
@@ -4027,7 +4088,7 @@ class NATS {
             char* body = cJSON_PrintUnformatted(root);
             cJSON_Delete(root);
             if (body == NULL) {
-                restart_ordered_soon(o, NATS_ORDERED_RETRY_MS);
+                restart_pull_soon(o, NATS_PULL_RETRY_MS);
                 return;
             }
 
@@ -4038,33 +4099,33 @@ class NATS {
                 rid = request_with_timeout(api, body,
                     [this, id, gen](nats_msg_t e) { ordered_created(id, gen, e); },
                     NATS_ORDERED_CREATE_TIMEOUT_MS,
-                    [this, id, gen]() { ordered_failed(id, gen, "no reply to the consumer create"); });
+                    [this, id, gen]() { pull_failed(id, gen, "no reply to the consumer create"); });
             }
             cJSON_free(body);
-            if (rid < 0) restart_ordered_soon(o, NATS_ORDERED_RETRY_MS);
+            if (rid < 0) restart_pull_soon(o, NATS_PULL_RETRY_MS);
         }
 
         // Asks for more once half of what was asked for has come. Called
         // with mutex held.
-        void ordered_pull(OrderedConsumer* o) {
-            if (o->pending > NATS_ORDERED_BATCH / 2) return;
+        void pull_more(PullConsumer* o) {
+            if (o->pending > o->batch / 2) return;
             char api[256];
             int n = snprintf(api, sizeof(api), "%s.CONSUMER.MSG.NEXT.%s.%s", js_api,
                              o->stream.c_str(), o->name.c_str());
             if (n <= 0 || n >= (int)sizeof(api)) return;
             char body[128];
             snprintf(body, sizeof(body), "{\"batch\":%d,\"expires\":%llu,\"idle_heartbeat\":%llu}",
-                     NATS_ORDERED_BATCH, (unsigned long long)NATS_ORDERED_EXPIRES_MS * 1000000ULL,
-                     (unsigned long long)NATS_ORDERED_HEARTBEAT_MS * 1000000ULL);
+                     o->batch, (unsigned long long)NATS_PULL_EXPIRES_MS * 1000000ULL,
+                     (unsigned long long)NATS_PULL_HEARTBEAT_MS * 1000000ULL);
             publish(api, body, o->inbox.c_str());
-            o->pending += NATS_ORDERED_BATCH;
+            o->pending += o->batch;
             o->last_seen = NATSUtil::millis();
         }
 
         // The reply to a consumer create: then the first pull.
         void ordered_created(size_t id, uint32_t gen, const nats_msg_t& e) {
             if (e.status == 503) {
-                ordered_failed(id, gen, "no JetStream (503)");
+                pull_failed(id, gen, "no JetStream (503)");
                 return;
             }
             int code = 0;
@@ -4073,7 +4134,7 @@ class NATS {
                 char why[160];
                 snprintf(why, sizeof(why), "consumer refused: %d %s", code, desc != NULL ? desc : "");
                 free((void*)desc);
-                ordered_failed(id, gen, why);
+                pull_failed(id, gen, why);
                 return;
             }
             // Nothing to deliver: caught up already. A consumer of new
@@ -4094,7 +4155,7 @@ class NATS {
                 free(json);
             }
             xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            OrderedConsumer* o = ordered[id];
+            PullConsumer* o = pulls[id];
             if (o->stopped || o->generation != gen) {
                 xSemaphoreGiveRecursive(mutex);
                 return;
@@ -4105,17 +4166,17 @@ class NATS {
             }
             bool fire = empty && !o->synced;
             if (fire) o->synced = true;
-            ordered_pull(o);
+            pull_more(o);
             xSemaphoreGiveRecursive(mutex);
             if (fire && o->on_synced) o->on_synced();
         }
 
-        void ordered_failed(size_t id, uint32_t gen, const char* why) {
+        void pull_failed(size_t id, uint32_t gen, const char* why) {
             xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            OrderedConsumer* o = ordered[id];
+            PullConsumer* o = pulls[id];
             if (!o->stopped && o->generation == gen) {
-                ESP_LOGW(tag, "Ordered consumer on %s: %s; retrying", o->stream.c_str(), why);
-                restart_ordered_soon(o, NATS_ORDERED_RETRY_MS);
+                ESP_LOGW(tag, "Consumer on %s: %s; retrying", o->stream.c_str(), why);  // name not known yet
+                restart_pull_soon(o, NATS_PULL_RETRY_MS);
             }
             xSemaphoreGiveRecursive(mutex);
         }
@@ -4123,9 +4184,9 @@ class NATS {
         // A message on the consumer's inbox: a delivery, a heartbeat, or a
         // status. A gap in the deliveries restarts the consumer after the
         // last sequence delivered.
-        void ordered_delivery(size_t id, uint32_t gen, const nats_msg_t& e) {
+        void pull_delivery(size_t id, uint32_t gen, const nats_msg_t& e) {
             xSemaphoreTakeRecursive(mutex, portMAX_DELAY);
-            OrderedConsumer* o = ordered[id];
+            PullConsumer* o = pulls[id];
             if (o->stopped || o->generation != gen) {
                 xSemaphoreGiveRecursive(mutex);
                 return;
@@ -4145,10 +4206,10 @@ class NATS {
                 if (NATSHeaders::get(e.headers, e.header_size, "Nats-Pending-Messages", v, sizeof(v))) {
                     o->pending -= atoi(v);
                     if (o->pending < 0) o->pending = 0;
-                    ordered_pull(o);
+                    pull_more(o);
                 } else {
-                    ESP_LOGW(tag, "Ordered consumer on %s: status %d; restarting", o->stream.c_str(), e.status);
-                    restart_ordered_soon(o, NATS_ORDERED_RETRY_MS);
+                    ESP_LOGW(tag, "Consumer %s on %s: status %d; starting again", o->name.c_str(), o->stream.c_str(), e.status);
+                    restart_pull_soon(o, NATS_PULL_RETRY_MS);
                 }
                 xSemaphoreGiveRecursive(mutex);
                 return;
@@ -4159,11 +4220,12 @@ class NATS {
                 xSemaphoreGiveRecursive(mutex);
                 return;
             }
-            if (consumer_seq != o->consumer_seq + 1) {
-                ESP_LOGW(tag, "Ordered consumer on %s: delivery %llu after %llu; restarting after %llu",
-                         o->stream.c_str(), (unsigned long long)consumer_seq,
+            // A durable consumer redelivers: only an ordered one has gaps.
+            if (o->ordered && consumer_seq != o->consumer_seq + 1) {
+                ESP_LOGW(tag, "Consumer %s on %s: delivery %llu after %llu; restarting after %llu",
+                         o->name.c_str(), o->stream.c_str(), (unsigned long long)consumer_seq,
                          (unsigned long long)o->consumer_seq, (unsigned long long)o->seq);
-                restart_ordered_soon(o, 0);
+                restart_pull_soon(o, 0);
                 xSemaphoreGiveRecursive(mutex);
                 return;
             }
@@ -4173,7 +4235,7 @@ class NATS {
             if (o->pending > 0) o->pending--;
             bool sync = remaining == 0 && !o->synced;
             if (sync) o->synced = true;
-            ordered_pull(o);
+            pull_more(o);
             xSemaphoreGiveRecursive(mutex);
 
             // on_msg and on_synced are set once and the consumer is never
@@ -4198,7 +4260,7 @@ class NATS {
                 }
 
                 process_request_timeouts();
-                process_ordered();
+                process_pulls();
                 if (ping_timer.process())
                     ping();
                 return;
@@ -4213,7 +4275,7 @@ class NATS {
                 }
 
                 process_request_timeouts();
-                process_ordered();
+                process_pulls();
                 if (ping_timer.process())
                     ping();
             } else if (!connected || (transport != NULL && !transport->is_connected())) {

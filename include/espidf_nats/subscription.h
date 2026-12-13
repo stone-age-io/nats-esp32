@@ -59,8 +59,8 @@ class Sub {
         // last message.
         bool inbox;
         // Pass JetStream idle heartbeats (status 100, no reply subject) to
-        // the callback instead of dropping them: an ordered_consume() watches
-        // them.
+        // the callback instead of dropping them: consume() and
+        // ordered_consume() watch them.
         bool heartbeats;
 
     private:
