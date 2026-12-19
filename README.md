@@ -8,8 +8,8 @@ An ESP-IDF and FreeRTOS C++ client for [NATS](https://nats.io).
 > three: the history is kept in full. It is maintained by [Stone Age](https://github.com/stone-age-io)
 > and stays a general-purpose NATS client.
 >
-> **2.0.0 changes the API** from 1.4 and removes the admin APIs.
-> [CHANGELOG.md](CHANGELOG.md) lists every change, and how to upgrade.
+> **Upgrading from 1.4?** 2.0.0 changed the API and removed the admin APIs.
+> [CHANGELOG.md](CHANGELOG.md) lists every change since, and how to upgrade.
 > The feature table below says which features are tested and which are not.
 
 ## Features
@@ -29,7 +29,9 @@ Each feature is one of:
 The QEMU tests run on ESP-IDF 5.5 (mbedTLS 3.x) and 6.0 (mbedTLS 4.x), target
 ESP32, dialling an IP address. Wi-Fi, real boards and a long run are checked by hand before each
 release ([RELEASING.md](RELEASING.md)). 2.0.0 was checked on an ESP32-S3 and an
-ESP32-C6, ESP-IDF 6.0.
+ESP32-C6, ESP-IDF 6.0. The checklist was not run for 2.1.0 or 3.0.0; 3.0.0 has
+run on an ESP32-S3 only as the client inside stone-esp32 v0.3.1, whose own
+checklist passed.
 
 | Feature | Status | Checked by |
 |---|---|---|
@@ -177,51 +179,71 @@ Simply `#include "espidf_nats.h"` in your code - all modules are included automa
 
 ## API
 
-```c
+The core of the client. The sections below cover TLS, WebSockets, headers,
+services, JetStream, KV and the Object Store.
+
+```cpp
+// A received message. Every pointer points into the receive buffer, which is
+// freed when the callback returns: copy what you keep.
+struct nats_msg_t {
+    const char* subject;
+    const int sid;
+    const char* reply;
+    const char* headers;      // the raw header block, or NULL
+    const int header_size;
+    const char* data;
+    const int size;
+    const int status;         // from the header line; 503 = no responders
+};
+
+// Callbacks are std::function: a lambda can capture state or `this`.
+typedef std::function<void(nats_msg_t)> sub_cb;
+typedef std::function<void()> event_cb;
+typedef std::function<void()> timeout_cb;
+typedef std::function<void(nats_disconnect_reason_t reason, const char* text)> disconnect_cb;
+typedef std::function<void(nats_error_code_t code, const char* text)> error_cb;
+
 class NATS {
-	typedef struct {
-		const char* subject;
-		const int sid;
-		const char* reply;
-		const char* data;
-		const int size;
-	} msg;
+public:
+    NATS(const char* hostname,
+         int port = NATS_DEFAULT_PORT,
+         const char* user = NULL,
+         const char* pass = NULL,
+         const nats_tls_config_t* tls_cfg = NULL);
+    NATS(const nats_server_t* server_list, size_t server_count,   // failover
+         const char* user = NULL,
+         const char* pass = NULL,
+         const nats_tls_config_t* tls_cfg = NULL);
 
-	typedef void (*sub_cb)(msg e);
-	typedef void (*event_cb)();
+    bool set_creds(const char* creds);          // a .creds file's contents
+    bool connect(unsigned long timeout_ms = 15000);
+    void disconnect();                          // stays closed until connect()
+    void set_ping_interval(unsigned long ms);   // how soon a dead link is noticed
+    bool set_inbox_prefix(const char* prefix);  // replies to <prefix>.<id>; default _INBOX
 
-	NATS(
-		const char* hostname,
-		int port = NATS_DEFAULT_PORT,
-		const char* user = NULL,
-		const char* pass = NULL
-	);
+    bool connected;
+    int max_outstanding_pings;                  // default 3
+    int max_reconnect_attempts;                 // -1 (default): no limit
 
-	bool connect();			// initiate the connection
-	void disconnect();      // close the connection; it stays closed until connect()
-	void set_ping_interval(unsigned long ms); // how soon a dead link is noticed
-	bool set_inbox_prefix(const char* prefix); // replies to <prefix>.<id>; default _INBOX
+    event_cb on_connect;                        // the server accepted the connection
+    disconnect_cb on_disconnect;                // the connection ended, and why
+    error_cb on_error;                          // the server sent -ERR
 
-	bool connected;			// whether or not the client is connected
+    void publish(const char* subject, const char* msg = NULL, const char* replyto = NULL);
+    void publish(const char* subject, const bool msg);
+    void publishf(const char* subject, const char* fmt, ...);
+    void publish_with_headers(const char* subject, const char* headers,
+                              const char* msg = NULL, const char* replyto = NULL);
 
-	int max_outstanding_pings;	// number of outstanding pings to allow before considering the connection closed (default 3)
-	int max_reconnect_attempts; // number of times to attempt reconnects, -1 means no maximum (default -1)
+    int subscribe(const char* subject, sub_cb cb, const char* queue = NULL, const int max_wanted = 0);
+    void unsubscribe(const int sid);
 
-	event_cb on_connect;         // the server accepted the connection
-	disconnect_cb on_disconnect; // (reason, server text): the connection ended, and why
-	error_cb on_error;           // (code, server text): the server sent -ERR
-
-	void publish(const char* subject, const char* msg = NULL, const char* replyto = NULL);
-	void publish(const char* subject, const bool msg);
-	void publishf(const char* subject, const char* fmt, ...);
-
-	int subscribe(const char* subject, sub_cb cb, const char* queue = NULL, const int max_wanted = 0);
-	void unsubscribe(const int sid);
-
-	nats_error_code_t request(const char* subject, const char* msg, NATSReply* reply, unsigned long timeout_ms = 5000); // blocks
-	int request_with_timeout(const char* subject, const char* msg, sub_cb cb, unsigned long timeout_ms, timeout_cb on_timeout = nullptr); // async
-
-}
+    nats_error_code_t request(const char* subject, const char* msg, NATSReply* reply,
+                              unsigned long timeout_ms = 5000);   // blocks; NATSReply is a copy
+    int request_with_timeout(const char* subject, const char* msg, sub_cb cb,
+                             unsigned long timeout_ms, timeout_cb on_timeout = nullptr,
+                             const int max_wanted = 1);            // async
+};
 ```
 
 ## TLS/SSL Usage
@@ -926,9 +948,10 @@ nats.kv_purge("device-state", "session", on_ack);
 
 **Device Configuration:**
 ```c
-// Store WiFi credentials
-nats.kv_put("device-config", "wifi_ssid", "MyNetwork", ...);
-nats.kv_put("device-config", "wifi_password", "secret123", ...);
+// Store settings an operator changes
+nats.kv_put("device-config", "report_interval_s", "60", ...);
+nats.kv_put("device-config", "display_brightness", "80", ...);
+// Not secrets: anything whose role can read the bucket reads every value.
 
 // Store sensor calibration
 nats.kv_put("sensors", "temp_offset", "2.5", ...);

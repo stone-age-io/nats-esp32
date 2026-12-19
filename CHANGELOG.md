@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Documentation only. The README's API section shows the 3.0.0 API:
+`std::function` callbacks, `nats_msg_t` with its headers and status, the TLS
+argument and the server-list constructor, `set_creds()`, and the blocking
+`request()`. The fork notice no longer headlines 2.0.0, the README says the
+board checklist was not run for 2.1.0 or 3.0.0, and the KV example keeps
+secrets out of a bucket.
+
 ## 3.0.0 (2026-12-13)
 
 No libsodium. nats-esp32 now links into any ESP-IDF project, whatever
