@@ -85,6 +85,13 @@ and ESP-IDF version in its README row under "Checked by".
 client reports in CONNECT, so the hardware checklist was not run again: the
 2.0.0 rows stand for it.
 
+3.0.1 was tagged without the checklist: still no Docker on the machine it was
+released from. It changes how the client reads its socket. That was checked on
+a KinCony F8 (ESP32-S3, ESP-IDF 6.0.3) over Wi-Fi, inside another application:
+a `kv_mirror` of 2,022 keys gave the same checksum whole and cut at random
+bytes, over TCP and TLS (certificate not verified), and survived three dropped
+links. Steps 2 to 4 were not run, so the 2.1.0 gap still stands.
+
 3.0.0 was tagged without the checklist too, for the same reason. It changes
 only where Ed25519, SHA-256 and base64 come from; CI checks each against
 known answers (host tests) and the QEMU suite signs in with NKeys and
