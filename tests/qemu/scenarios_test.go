@@ -79,6 +79,18 @@ func TestUntrustedServerRefused(t *testing.T) {
 	}
 }
 
+// A client set to use TLS never talks in plain text. The server's INFO is not
+// protected, so one that does not ask for TLS may have been tampered with.
+func TestTLSNotDowngraded(t *testing.T) {
+	p := newPKI(t)
+	s := startServer(t, nil)
+	d := bootDevice(t)
+	d.checkSockets()
+	if r := d.do(connectArgs(s, tlsOpts(p)...)); !strings.HasPrefix(r, "@err") {
+		t.Fatalf("connected without TLS: %s", r)
+	}
+}
+
 // Issue 1.10: two messages that arrive in one TLS record are both delivered
 // without waiting for more traffic.
 func TestTLSMessagesSentTogether(t *testing.T) {

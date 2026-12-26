@@ -1732,13 +1732,16 @@ class NATS {
                     }
                 }
 
-                // NATS STARTTLS: Upgrade to TLS if server requires it and TLS is configured.
+                // NATS STARTTLS: upgrade if the server requires TLS, or if the
+                // application asked for it. INFO is plain text: someone in
+                // between can take tls_required out, so its absence must not
+                // stop a client that wants TLS.
                 // Guard against upgrading a connection that's already TLS: an async
                 // INFO arrives after the upgrade, and upgrading twice wedges reconnect.
-                if (server_tls_required && transport == NULL) {
+                if ((server_tls_required || tls_config.enabled) && transport == NULL) {
                     bool already_tls = using_mbedtls_directly;
                     if (already_tls) {
-                        ESP_LOGI(tag, "Server requires TLS - already secured (native TLS)");
+                        ESP_LOGI(tag, "TLS - already secured (native TLS)");
                     } else {
                         if (!tls_config.enabled) {
                             ESP_LOGE(tag, "Server requires TLS but TLS not configured");

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **TLS cannot be stripped from a connection.** The client started TLS only if
+  the server's INFO asked for it. INFO is plain text, so someone between the two
+  could take that out, and the client went on without TLS: it sent its
+  credentials and its messages in the clear. With `tls_config.enabled` it now
+  always starts TLS. A client set to use TLS against a server without it used to
+  connect in plain text, and no longer connects. WebSocket (`wss://`) was not
+  affected.
+
 ## 3.0.1 (2026-12-25)
 
 Faster receiving. The API is unchanged. The board checklist was not run for

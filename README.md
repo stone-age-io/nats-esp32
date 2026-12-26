@@ -53,6 +53,7 @@ checklist passed.
 | Permissions violation reported, connection kept | Tested | `TestDeniedSubscription` |
 | TLS (STARTTLS) verified against a CA | Tested, TLS 1.3 | `TestTLS`, `TestTLSMessagesSentTogether` |
 | Mutual TLS | Tested | `TestMTLS` |
+| TLS that cannot be stripped from the connection | Tested | `TestTLSNotDowngraded` |
 | Refusing an untrusted server, by CA or certificate bundle; TLS with neither refused at once, `wss://` included | Tested | `TestUntrustedServerRefused`, `TestWebSocketTLS` |
 | Certificate bundle accepting a public CA | Checked by hand: the handshake completes | ESP32-S3 and ESP32-C6 against `demo.nats.io`; the connection then dies on the server's budget, see "The server's TLS timeout" |
 | TLS 1.2; TLS 1.3 on mbedTLS 3.x (ESP-IDF 5.5) and 4.x (ESP-IDF 6.0) | Tested | `TestTLS12`; every TLS scenario runs on both ESP-IDF lines |
@@ -271,7 +272,7 @@ NATS nats("nats.example.com", 4222, "user", "pass", &tls_config);
 
 ### TLS Configuration Options
 
-- **enabled**: Set to `true` to enable TLS/SSL encryption
+- **enabled**: Set to `true` to enable TLS/SSL encryption. The client then never talks in plain text, whatever the server says
 - **ca_cert**: PEM-encoded CA certificate for server verification
 - **ca_cert_len**: Length of the CA certificate buffer
 - **client_cert**: PEM-encoded client certificate for mutual TLS (optional)
