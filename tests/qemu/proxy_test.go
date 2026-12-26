@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // proxy sits between the device and a server, to break a connection in ways
@@ -21,6 +22,8 @@ import (
 //     connection, then stall it: a link that dies partway through a message.
 //   - hold() and release(): keep what the server sends on each open
 //     connection, then deliver it all, late.
+//   - chop(n): deliver what the server sends in pieces of n bytes, each in
+//     its own packet. 0 stops it.
 //   - reset(): close every open connection with a TCP reset, so the
 //     device's next write on it fails. New connections are forwarded.
 type proxy struct {
@@ -43,6 +46,7 @@ type downlink struct {
 	stalled *atomic.Bool
 	half    bool // forward half of the next read, then stall
 	held    bool // keep reads in pending
+	piece   int  // forward in pieces of this many bytes; 0: whole
 	pending []byte
 }
 
@@ -101,6 +105,7 @@ func (p *proxy) eachDown(f func(d *downlink)) {
 
 func (p *proxy) stallMidNext() { p.eachDown(func(d *downlink) { d.half = true }) }
 func (p *proxy) hold()         { p.eachDown(func(d *downlink) { d.held = true }) }
+func (p *proxy) chop(n int)    { p.eachDown(func(d *downlink) { d.piece = n }) }
 
 func (p *proxy) release() {
 	p.eachDown(func(d *downlink) {
@@ -181,7 +186,15 @@ func pipe(src, dst net.Conn, stalled *atomic.Bool, cutAt int, down *downlink) {
 				down.pending = append(down.pending, buf[:n]...)
 			}
 			skip := stalled.Load() || len(down.pending) > 0
+			piece := down.piece
 			down.mu.Unlock()
+			for !skip && piece > 0 && n > piece {
+				if _, werr := dst.Write(buf[:piece]); werr != nil {
+					return
+				}
+				time.Sleep(time.Millisecond)
+				n = copy(buf, buf[piece:n])
+			}
 			if skip {
 				if err != nil {
 					return

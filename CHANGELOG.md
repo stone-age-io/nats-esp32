@@ -2,7 +2,19 @@
 
 ## Unreleased
 
-Documentation only. The README's API section shows the 3.0.0 API:
+### Changed
+
+- **Messages are read in blocks, not a byte at a time.** Every character of a
+  protocol line took a system call. On an ESP32-S3 over WiFi, a `kv_mirror`
+  of 2,022 keys now takes 3.6 s instead of 14.4 s, of which 3.2 s is the
+  application's. The buffer adds 1 KB to each `NATS` object: keep one off a
+  task's stack. WebSocket connections had a buffer already.
+- **A server that sends anything between its INFO and the TLS handshake is
+  refused.** Those bytes are not protected by TLS.
+
+### Documentation
+
+The README's API section shows the 3.0.0 API:
 `std::function` callbacks, `nats_msg_t` with its headers and status, the TLS
 argument and the server-list constructor, `set_creds()`, and the blocking
 `request()`. The fork notice no longer headlines 2.0.0, the README says the

@@ -102,6 +102,54 @@ func TestTLSMessagesSentTogether(t *testing.T) {
 	}
 }
 
+// The client reads the socket in blocks. Messages split at any byte, and many
+// messages in one read, all arrive whole, in order, and without waiting for
+// more traffic. The payloads hold CRLFs and look like protocol lines.
+func TestMessagesSplitAndJoined(t *testing.T) {
+	p := newPKI(t)
+	d := bootDevice(t)
+	d.checkSockets()
+	for _, c := range []struct {
+		name string
+		s    *testServer
+		opts []string
+	}{
+		{"tcp", startServer(t, nil), nil},
+		{"tls", startTLSServer(t, p, false), tlsOpts(p)},
+	} {
+		peer := c.s.peer(t)
+		px := startProxy(t, c.s)
+		d.must(px.connectArgs(c.opts...))
+		d.must("sub blocks")
+		d.must("flush")
+
+		send := func(how string) {
+			var want []string
+			for i := range 8 {
+				want = append(want, fmt.Sprintf("%s %d\r\nMSG blocks 1 4\r\n%s", how, i, strings.Repeat("x", i*200)))
+				_ = peer.Publish("blocks", []byte(want[i]))
+			}
+			_ = peer.Flush()
+			if how == "joined" {
+				time.Sleep(200 * time.Millisecond) // let the proxy hold all of them
+				px.release()
+			}
+			for i := range want {
+				if got := msgData(t, d.event("msg ", 10*time.Second)); got != want[i] {
+					t.Fatalf("%s, %s, message %d: got %q, want %q", c.name, how, i, got, want[i])
+				}
+			}
+		}
+		px.chop(7)
+		send("split")
+		px.chop(0)
+		px.hold()
+		send("joined")
+		d.must("disconnect")
+		d.event("disconnected", 10*time.Second)
+	}
+}
+
 // Issue 1.3: a subscription the server refuses leaves the connection up, the
 // error is reported, and other subscriptions keep delivering.
 func TestDeniedSubscription(t *testing.T) {

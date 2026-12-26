@@ -1457,6 +1457,30 @@ class NATS {
             return true;
         }
 
+        // Bytes read from the socket and not used yet. Reading a protocol line
+        // straight from the socket took a system call for every character.
+        char rx[1024];
+        size_t rx_pos = 0;
+        size_t rx_len = 0;
+
+        // Reads 1 to n bytes from the connection, waiting for the first. Every
+        // read goes through here. Returns what recv() or mbedtls_ssl_read()
+        // does. Call it with io_mutex held.
+        int read_some(char* dst, size_t n) {
+            if (rx_pos == rx_len) {
+                int ret = (using_mbedtls_directly && mbedtls_ssl != NULL)
+                              ? mbedtls_ssl_read(mbedtls_ssl, (unsigned char*)rx, sizeof(rx))
+                              : ::recv(sockfd, rx, sizeof(rx), 0);
+                if (ret <= 0) return ret;
+                rx_pos = 0;
+                rx_len = (size_t)ret;
+            }
+            if (n > rx_len - rx_pos) n = rx_len - rx_pos;
+            memcpy(dst, rx + rx_pos, n);
+            rx_pos += n;
+            return (int)n;
+        }
+
         /**
          * Read exactly n bytes from socket (for binary payloads like MSG/HMSG)
          * Does NOT interpret \r or \n specially - reads raw bytes
@@ -1493,14 +1517,7 @@ class NATS {
             if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
 
             while (total_read < n) {
-                int ret;
-                size_t to_read = n - total_read;
-
-                if (using_mbedtls_directly && mbedtls_ssl != NULL) {
-                    ret = mbedtls_ssl_read(mbedtls_ssl, (unsigned char*)(buf + total_read), to_read);
-                } else {
-                    ret = ::recv(sockfd, buf + total_read, to_read, 0);
-                }
+                int ret = read_some(buf + total_read, n - total_read);
 
                 // mbedtls 1.3 may emit WANT_READ/WANT_WRITE mid-stream (post-handshake
                 // NewSessionTicket etc.); retry instead of tearing down the connection.
@@ -1547,13 +1564,7 @@ class NATS {
 
             while (remaining > 0) {
                 size_t to_read = (remaining < sizeof(discard)) ? remaining : sizeof(discard);
-                int ret;
-
-                if (using_mbedtls_directly && mbedtls_ssl != NULL) {
-                    ret = mbedtls_ssl_read(mbedtls_ssl, (unsigned char*)discard, to_read);
-                } else {
-                    ret = ::recv(sockfd, discard, to_read, 0);
-                }
+                int ret = read_some(discard, to_read);
 
                 if (NATS_TLS_IS_RETRYABLE(ret)) {
                     vTaskDelay(pdMS_TO_TICKS(10));
@@ -1625,11 +1636,7 @@ class NATS {
             if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
 
             while (true) {
-                if (using_mbedtls_directly && mbedtls_ssl != NULL) {
-                    ret = mbedtls_ssl_read(mbedtls_ssl, (unsigned char*)&c, 1);
-                } else {
-                    ret = ::recv(sockfd, &c, 1, 0);
-                }
+                ret = read_some(&c, 1);
                 if (NATS_TLS_IS_RETRYABLE(ret)) {
                     vTaskDelay(pdMS_TO_TICKS(10));
                     continue;
@@ -2526,10 +2533,11 @@ class NATS {
             else disconnect_reason = NATS_DISCONNECT_NETWORK;
         }
 
-        // True when there is something to read: bytes mbedTLS has already
+        // True when there is something to read: bytes in rx, bytes mbedTLS has already
         // decrypted (a TLS record can hold several messages, and select() cannot
         // see what mbedTLS buffers), or data waiting on the socket.
         bool socket_readable(long timeout_us) {
+            if (rx_pos < rx_len) return true;
             if (using_mbedtls_directly && mbedtls_ssl != NULL &&
                 mbedtls_ssl_get_bytes_avail(mbedtls_ssl) > 0) {
                 return true;
@@ -2543,6 +2551,13 @@ class NATS {
 
         bool upgrade_to_tls() {
             if (!tls_config.enabled || sockfd < 0) {
+                return false;
+            }
+            // After INFO the server waits for our handshake. Anything it already
+            // sent is not protected by TLS: never take it for what is.
+            if (rx_pos < rx_len) {
+                ESP_LOGE(tag, "The server sent more than INFO before TLS");
+                last_error_code = NATS_ERR_PROTOCOL_ERROR;
                 return false;
             }
 
@@ -3063,6 +3078,7 @@ class NATS {
             // socket or TLS context that is being freed.
             if (io_mutex != NULL) xSemaphoreTakeRecursive(io_mutex, portMAX_DELAY);
             broken = false;
+            rx_pos = rx_len = 0;
             if (using_mbedtls_directly) {
                 cleanup_mbedtls();
             }
