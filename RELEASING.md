@@ -85,6 +85,11 @@ and ESP-IDF version in its README row under "Checked by".
 client reports in CONNECT, so the hardware checklist was not run again: the
 2.0.0 rows stand for it.
 
+3.0.2 was tagged without the checklist, for the same reason as 3.0.1. It changes
+only when TLS starts. On the KinCony F8, inside the same application, the board
+refused a server with another CA, another name, an expired certificate, no TLS,
+or an INFO with `tls_required` taken out, and it synced from a good one.
+
 3.0.1 was tagged without the checklist: still no Docker on the machine it was
 released from. It changes how the client reads its socket. That was checked on
 a KinCony F8 (ESP32-S3, ESP-IDF 6.0.3) over Wi-Fi, inside another application:

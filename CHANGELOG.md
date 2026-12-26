@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 3.0.2 (2026-12-25)
+
+A security fix for TLS. Update if you use
+`tls_config`. The API is unchanged. The board checklist was not run for this
+release; [RELEASING.md](RELEASING.md) says what was.
 
 ### Security
 

@@ -29,7 +29,7 @@ Each feature is one of:
 The QEMU tests run on ESP-IDF 5.5 (mbedTLS 3.x) and 6.0 (mbedTLS 4.x), target
 ESP32, dialling an IP address. Wi-Fi, real boards and a long run are checked by hand before each
 release ([RELEASING.md](RELEASING.md)). 2.0.0 was checked on an ESP32-S3 and an
-ESP32-C6, ESP-IDF 6.0. The checklist was not run for 2.1.0, 3.0.0 or 3.0.1; 3.0.0 has
+ESP32-C6, ESP-IDF 6.0. The checklist was not run for 2.1.0 or any 3.0.x; 3.0.0 has
 run on an ESP32-S3 only as the client inside stone-esp32 v0.3.1, whose own
 checklist passed.
 
@@ -1215,6 +1215,10 @@ Common configuration options can be customized by defining them before including
 ```
 
 ## Version History
+
+### 3.0.2 (2026-12-25)
+- **Security:** with `tls_config.enabled` the client always starts TLS. Before, someone on the network could take the request for TLS out of the server's INFO, and the client sent its credentials and messages in the clear.
+- A client set to use TLS no longer connects to a server without it. The board checklist was not run for this release.
 
 ### 3.0.1 (2026-12-25)
 - **Faster receiving:** the client reads the socket in blocks, not a byte at a time. A `kv_mirror` of 2,022 keys on an ESP32-S3 over Wi-Fi takes 3.6 s instead of 14.4 s. Each `NATS` object is 1 KB larger.

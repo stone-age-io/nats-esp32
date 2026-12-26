@@ -1,4 +1,4 @@
-version: 3.0.1
+version: 3.0.2
 description: NATS client for ESP-IDF (hard fork of debsahu/espidf-nats)
 license: MIT
 dependencies:
