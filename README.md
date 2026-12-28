@@ -296,7 +296,7 @@ nats_tls_config_t tls_config = {
     .ca_cert_len = 0,
     .skip_cert_verification = false,
     .server_name = "nats.example.com",
-    .crt_bundle_attach = esp_crt_bundle_attach  // Use system CA bundle
+    .crt_bundle_attach = (void*)esp_crt_bundle_attach  // Use system CA bundle
 };
 ```
 
@@ -374,15 +374,8 @@ Connect to NATS servers using WebSocket transport (ws:// and wss://), allowing c
 
 ### Requirements
 
-1. Enable WebSocket client in ESP-IDF menuconfig:
-   ```
-   Component config → ESP-TLS → [*] Enable WebSocket Client
-   ```
-
-2. Or add to your project's `sdkconfig.defaults`:
-   ```
-   CONFIG_ESP_WEBSOCKET_CLIENT_ENABLE=y
-   ```
+Nothing to enable. This component depends on `esp_websocket_client`, and
+WebSocket support is compiled in when that component is present.
 
 ### Basic WebSocket Connection
 
@@ -1195,7 +1188,7 @@ nats.exponential_backoff_enabled = true;
 // Each delay is random, between 0 and a cap that doubles per attempt:
 // 1s, 2s, 4s, 8s, 16s, then 30s. The randomness keeps a fleet that lost
 // its server together from reconnecting all at once.
-// Configure in espidf_nats.h:
+// To change them, define before including espidf_nats.h:
 // #define NATS_RECONNECT_INTERVAL 1000UL        // Initial delay
 // #define NATS_MAX_RECONNECT_DELAY 30000UL      // Maximum delay
 ```

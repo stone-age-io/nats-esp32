@@ -1,27 +1,22 @@
 # NATS Test App - Quick Start Guide
 
-## 🚀 One-Line Setup
-
-```bash
-make nats-up && make build && make flash-monitor
-```
-
 ## 📋 Step-by-Step Setup
 
-### 1. Start NATS Server
+### 1. Start the NATS server
 ```bash
-make nats-up          # Starts all NATS servers
-# or
-make nats-basic       # Just basic NATS (port 4222)
+make nats-jetstream   # the server the tests use (port 4223)
+nats -s nats://localhost:4223 stream add TEST_STREAM --subjects "test.js.>" --storage memory --defaults
+nats -s nats://localhost:4223 consumer add TEST_STREAM test_consumer --pull --ack explicit --defaults
+nats -s nats://localhost:4223 kv add test_config --storage memory
 ```
 
 ### 2. Configure WiFi & NATS
 Edit `main/main.cpp`:
 ```cpp
-#define WIFI_SSID      "YourWiFiName"
-#define WIFI_PASS      "YourPassword"
-#define NATS_SERVER    "host.docker.internal"  // or your machine's IP
-#define NATS_PORT      4222
+#define WIFI_SSID      "YOUR_WIFI_SSID"
+#define WIFI_PASS      "YOUR_WIFI_PASSWORD"
+#define NATS_SERVER    "192.168.1.100"  // your computer's LAN IP address
+#define NATS_PORT      4223             // the JetStream server
 ```
 
 ### 3. Build & Flash
@@ -59,7 +54,6 @@ make clean            # Clean build artifacts
 
 ### Complete Testing Workflow
 ```bash
-make test-local         # Start NATS + flash + monitor (interactive)
 make test-websocket     # Start WebSocket NATS + flash + monitor
 make test-websocket-tls # Start Secure WebSocket + flash + monitor
 ```
@@ -95,8 +89,8 @@ ifconfig | grep "inet "
 # Stop existing NATS servers
 make nats-down
 
-# Check what's using port 4222
-lsof -i :4222
+# Check what's using port 4223
+lsof -i :4223
 
 # Restart
 make nats-up
@@ -114,23 +108,29 @@ make build
 
 ## 📊 What Tests Run?
 
-1. **Basic Pub/Sub** - Simple message passing
-2. **Callback Publishing** - Tests deadlock prevention
-3. **Request/Reply** - Service pattern
-4. **Thread Safety** - Concurrent access from multiple tasks
-5. **Connection Metrics** - Statistics tracking
+| Group | Tests |
+|---|---|
+| `RUN_BASIC_TESTS` | Pub/sub, member function callback, request/reply, headers, service |
+| `RUN_JETSTREAM_TESTS` | Publish with ACK, fetch from a pull consumer |
+| `RUN_KV_TESTS` | Put, get |
+| `RUN_ADVANCED_TESTS` | Connection metrics, reconnection |
+| `RUN_PUBLIC_CA_TEST` | TLS to `demo.nats.io` with the certificate bundle (needs internet) |
+| `RUN_WEBSOCKET_TESTS`, `RUN_WEBSOCKET_TLS_TESTS` | Off by default: the same basics over `ws://` and `wss://` |
 
 ## ✅ Success Indicators
 
-Watch for these in serial monitor:
 ```
-✅ Connected to NATS server
-✅ Test 1 completed
-✅ Test 2 completed (no deadlock)
-✅ Test 3 completed
-✅ Test 4 completed
-✅ Test 5 completed
+I (xxx) nats_test: ========== TEST: Basic Pub/Sub ==========
+I (xxx) nats_test: ✅ PASS: Basic Pub/Sub
+...
+I (xxx) nats_test:   ✅ Passed: 11
+I (xxx) nats_test:   ❌ Failed: 1
+I (xxx) nats_test: ⚠️  Some tests failed. Check logs above.
 ```
+
+The one failure is expected: the public CA test times out against `demo.nats.io`
+on every board tried so far, and [RELEASING.md](../RELEASING.md) says why. Set
+`RUN_PUBLIC_CA_TEST` to 0 to leave it out.
 
 ## ❌ Failure Indicators
 
@@ -143,23 +143,23 @@ Watch for these in serial monitor:
 
 - **Full Documentation**: [README.md](README.md)
 - **Docker Setup**: [DOCKER.md](DOCKER.md)
-- **Component Docs**: [../espidf-nats/README.md](../espidf-nats/README.md)
+- **Component Docs**: [../README.md](../README.md)
 
 ## 🆘 Quick Help
 
 ```bash
 make help             # Show all make commands
 make nats-status      # Check NATS status
-curl http://localhost:8222/varz  # NATS server info
+curl http://localhost:8223/varz  # NATS server info
 ```
 
 ## 💡 Pro Tips
 
 1. **Use Local NATS**: Much faster than public demo server
 2. **Check Logs First**: `make nats-logs` when connection fails
-3. **Monitor NATS**: Open http://localhost:8222 in browser
-4. **Test with CLI**: `nats sub ">" --server=localhost:4222`
-5. **IP vs Hostname**: Use IP address if `host.docker.internal` doesn't work
+3. **Monitor NATS**: Open http://localhost:8223 in browser
+4. **Test with CLI**: `nats sub ">" --server=localhost:4223`
+5. **Use your computer's IP address**: `localhost` and `host.docker.internal` do not work from the ESP32
 
 ---
 

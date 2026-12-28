@@ -44,8 +44,6 @@ make nats-basic
 
 **Connect from ESP32:**
 ```cpp
-NATS nats("host.docker.internal", 4222);  // If ESP32 on same machine
-// or
 NATS nats("192.168.1.100", 4222);         // Your machine's IP
 ```
 
@@ -66,7 +64,7 @@ make nats-jetstream
 
 **Connect from ESP32:**
 ```cpp
-NATS nats("host.docker.internal", 4223);
+NATS nats("192.168.1.100", 4223);         // Your machine's IP
 ```
 
 **Test JetStream:**
@@ -116,7 +114,7 @@ nats_tls_config_t tls_config = {
     .server_name = "localhost"
 };
 
-NATS nats("host.docker.internal", 4224, NULL, NULL, &tls_config);
+NATS nats("192.168.1.100", 4224, NULL, NULL, &tls_config);
 ```
 
 ### 4. WebSocket NATS Server (nats-websocket)
@@ -184,7 +182,12 @@ Certificates are automatically generated when starting the TLS server for the fi
 
 ### Manual Certificate Generation
 
+The secure WebSocket example connects by IP address, so first add your computer's
+IP under `[alt_names]` in `docker/scripts/generate-certs.sh`. The TLS example
+above sets `server_name = "localhost"` and does not need it.
+
 ```bash
+rm -f docker/certs/*.pem   # existing certificates are not replaced
 make certs-gen
 ```
 
@@ -205,14 +208,8 @@ target_add_binary_data(${COMPONENT_TARGET} "../docker/certs/ca-cert.pem" TEXT)
 
 ## Connecting ESP32 to Docker NATS
 
-### Method 1: Using host.docker.internal (macOS/Windows)
-
-If your ESP32 and computer are on the same network:
-```cpp
-NATS nats("host.docker.internal", 4222);
-```
-
-### Method 2: Using Host Machine IP
+The ESP32 and your computer must be on the same network. `localhost` and
+`host.docker.internal` do not work from the ESP32.
 
 Find your machine's IP address:
 ```bash
@@ -227,17 +224,6 @@ Then use the IP in your ESP32 code:
 ```cpp
 NATS nats("192.168.1.100", 4222);  // Your machine's IP
 ```
-
-### Method 3: Docker Host Network (Linux only)
-
-Modify `docker-compose.yml`:
-```yaml
-services:
-  nats-basic:
-    network_mode: host
-```
-
-Then connect to `localhost:4222` from ESP32.
 
 ## Monitoring NATS Servers
 
@@ -385,14 +371,13 @@ docker-compose up -d nats-jetstream
 
 ### Custom NATS Configuration
 
-Edit configuration files in `docker/config/`:
-- `nats-basic.conf`
-- `nats-jetstream.conf`
-- `nats-tls.conf`
-- `nats-websocket.conf`
-- `nats-websocket-tls.conf`
+| Server | Configured in |
+|---|---|
+| `nats-basic`, `nats-jetstream` | the `command:` flags in `docker-compose.yml` |
+| `nats-tls` | `docker/nats-tls.conf` |
+| `nats-websocket`, `nats-websocket-tls` | the file of the same name in `docker/config/` |
 
-Then rebuild:
+The other files in `docker/config/` are not used. After a change:
 ```bash
 docker-compose down
 docker-compose up -d
@@ -400,28 +385,21 @@ docker-compose up -d
 
 ### Adding Authentication
 
-Edit `docker/config/nats-basic.conf`:
-```conf
-authorization {
-    users = [
-        {user: "esp32", password: "password123"}
-    ]
-}
+Add two flags to the `command:` of `nats-basic` in `docker-compose.yml`:
+```yaml
+      - "--user=esp32"
+      - "--pass=password123"
 ```
 
-Restart:
+Apply it (`restart` does not read `docker-compose.yml` again):
 ```bash
-docker-compose restart nats-basic
+docker-compose up -d nats-basic
 ```
 
 Connect from ESP32:
 ```cpp
-NATS nats("host.docker.internal", 4222, "esp32", "password123");
+NATS nats("192.168.1.100", 4222, "esp32", "password123");
 ```
-
-### Clustering Multiple NATS Servers
-
-See `docker-compose.yml` for cluster configuration examples.
 
 ## Resources
 

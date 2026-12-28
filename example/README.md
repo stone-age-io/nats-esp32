@@ -1,54 +1,20 @@
 # NATS Client Test Application
 
-This is a comprehensive test application for the ESP-IDF NATS client library. It validates all critical functionality including thread safety, deadlock prevention, and memory management.
+The test program for the nats-esp32 component. It connects an ESP32 to a NATS
+server, runs each feature once and prints a pass or fail for each.
 
-## Purpose
+## Tests
 
-This test application was created to validate the critical fixes made to the espidf-nats component:
-- ✅ Thread safety with FreeRTOS mutexes
-- ✅ Deadlock prevention (callbacks calling NATS methods)
-- ✅ Memory safety (new/delete matching, overflow protection)
-- ✅ Race condition fixes
-- ✅ Code duplication cleanup
+The switches are at the top of [main/main.cpp](main/main.cpp).
 
-## Test Scenarios
-
-### Test 1: Basic Pub/Sub
-Tests fundamental publish/subscribe functionality:
-- Subscribes to a subject
-- Publishes multiple messages
-- Validates message reception
-- Verifies callback execution
-
-### Test 2: Callback Publishing (Deadlock Prevention)
-Critical test for deadlock prevention:
-- Callback publishes messages (recursive NATS calls)
-- Tests ping/pong pattern with callbacks calling `publish()`
-- Validates that mutex is released before callback execution
-- **This would deadlock without the fixes**
-
-### Test 3: Request/Reply Pattern
-Tests request/reply messaging:
-- Creates a service responder
-- Sends request and receives reply
-- Tests inbox subject generation
-- Validates reply-to mechanism
-
-### Test 4: Thread Safety (Concurrent Publishing)
-Tests multi-threaded access:
-- Creates multiple FreeRTOS tasks
-- Each task publishes messages concurrently
-- Validates mutex protection of shared state
-- Tests subscription array thread safety
-- **This would crash without mutex protection**
-
-### Test 5: Connection Metrics
-Validates metrics tracking:
-- Messages sent/received counters
-- Bytes sent/received counters
-- Reconnection count
-- Connection uptime
-- Compares with test statistics
+| Group | Tests |
+|---|---|
+| `RUN_BASIC_TESTS` | Pub/sub, member function callback, request/reply, headers, service |
+| `RUN_JETSTREAM_TESTS` | Publish with ACK, fetch from a pull consumer |
+| `RUN_KV_TESTS` | Put, get |
+| `RUN_ADVANCED_TESTS` | Connection metrics, reconnection |
+| `RUN_PUBLIC_CA_TEST` | TLS to `demo.nats.io` with the certificate bundle (needs internet) |
+| `RUN_WEBSOCKET_TESTS`, `RUN_WEBSOCKET_TLS_TESTS` | Off by default: the same basics over `ws://` and `wss://` |
 
 ## Prerequisites
 
@@ -62,10 +28,9 @@ Validates metrics tracking:
 3. **NATS Server**: Either:
    - **Local Docker NATS** (recommended): See [DOCKER.md](DOCKER.md) for setup
      ```bash
-     make nats-up          # Start all NATS servers
-     make nats-basic       # Start basic NATS only (port 4222)
+     make nats-jetstream   # The one the tests use by default (port 4223)
+     make nats-up          # Or all of them
      ```
-   - Public demo server: `demo.nats.io:4222` (default in code)
    - Your own NATS server
 
 4. **Docker** (optional, for local NATS server):
@@ -74,56 +39,43 @@ Validates metrics tracking:
 
 ## Configuration
 
-### WiFi Settings
+Edit [main/main.cpp](main/main.cpp):
 
-Edit [main/main.cpp](main/main.cpp) and update:
 ```cpp
 #define WIFI_SSID      "YOUR_WIFI_SSID"
 #define WIFI_PASS      "YOUR_WIFI_PASSWORD"
+#define NATS_SERVER    "192.168.1.100"  // your computer's LAN IP address
+#define NATS_PORT      4223             // the JetStream server
 ```
 
-### NATS Server Settings
-
-Edit [main/main.cpp](main/main.cpp) and update:
-```cpp
-#define NATS_SERVER    "demo.nats.io"  // or your server hostname/IP
-#define NATS_PORT      4222
-```
-
-**For Local Docker NATS Server:**
-```cpp
-// If ESP32 and Docker are on same machine (macOS/Windows):
-#define NATS_SERVER    "host.docker.internal"
-#define NATS_PORT      4222
-
-// Or use your machine's local IP:
-#define NATS_SERVER    "192.168.1.100"  // Your machine's IP
-#define NATS_PORT      4222
-```
+Use the address of the computer that runs Docker. `localhost` and
+`host.docker.internal` do not work: on the ESP32 they do not mean your computer.
 
 📖 **See [DOCKER.md](DOCKER.md) for complete Docker setup instructions.**
 
 ## Quick Start with Docker (Recommended)
 
-The easiest way to test is using the local Docker NATS server:
-
 ```bash
-cd /Users/debsahu/Workspace/nats-test-app
+cd example
 
-# 1. Start local NATS server
-make nats-up
+# 1. Start the JetStream server
+make nats-jetstream
 
-# 2. Update main/main.cpp with your WiFi credentials and use "host.docker.internal" or your IP
+# 2. Create what the tests use. The device does not create streams, consumers or buckets.
+nats -s nats://localhost:4223 stream add TEST_STREAM --subjects "test.js.>" --storage memory --defaults
+nats -s nats://localhost:4223 consumer add TEST_STREAM test_consumer --pull --ack explicit --defaults
+nats -s nats://localhost:4223 kv add test_config --storage memory
 
-# 3. Build and flash
-make build
+# 3. Set your WiFi and your computer's IP address in main/main.cpp
+
+# 4. Build and flash
 make flash-monitor
 ```
 
 ## Building
 
 ```bash
-cd /Users/debsahu/Workspace/nats-test-app
+cd example
 
 # Configure the project (first time only)
 idf.py menuconfig
@@ -149,49 +101,17 @@ idf.py -p /dev/ttyUSB0 flash monitor
 ## Expected Output
 
 ```
-╔════════════════════════════════════════════════╗
-║   ESP-IDF NATS Client Test Application        ║
-║   Testing Thread Safety & Deadlock Prevention  ║
-╚════════════════════════════════════════════════╝
-
-I (xxx) nats_test: WiFi connected, IP: 192.168.1.xxx
-I (xxx) nats_test: Connecting to NATS server at demo.nats.io:4222...
-I (xxx) nats_test: ✅ Connected to NATS server
-
-=== Test 1: Basic Pub/Sub ===
+I (xxx) nats_test: ========== TEST: Basic Pub/Sub ==========
+I (xxx) nats_test: ✅ PASS: Basic Pub/Sub
 ...
-
-=== Test 2: Callback Publishing (Deadlock Prevention) ===
-I (xxx) nats_test: 📨 PING received, sending PONG
-I (xxx) nats_test: 📨 PONG received: PONG
-I (xxx) nats_test: ✅ Test 2 completed (no deadlock)
-
-=== Test 3: Request/Reply ===
-...
-
-=== Test 4: Thread Safety (Concurrent Publishing) ===
-...
-
-=== Test 5: Connection Metrics ===
-📊 NATS Connection Metrics:
-  Messages sent: 50
-  Messages received: 45
-  Bytes sent: 1234
-  Bytes received: 987
-  Reconnections: 0
-  Uptime: 12345 ms
-
-✅ All tests completed
+I (xxx) nats_test:   ✅ Passed: 11
+I (xxx) nats_test:   ❌ Failed: 1
+I (xxx) nats_test: ⚠️  Some tests failed. Check logs above.
 ```
 
-## What to Watch For
-
-### Success Indicators
-- ✅ No crashes or reboots
-- ✅ All messages are sent and received
-- ✅ Callbacks execute without deadlock
-- ✅ Multiple tasks publish without crashes
-- ✅ Metrics match expected values
+The one failure is expected: the public CA test times out against `demo.nats.io`
+on every board tried so far, and [RELEASING.md](../RELEASING.md) says why. Set
+`RUN_PUBLIC_CA_TEST` to 0 to leave it out.
 
 ### Failure Indicators
 - ❌ Task watchdog timeouts (deadlock)
@@ -208,8 +128,7 @@ I (xxx) nats_test: ✅ Test 2 completed (no deadlock)
 
 ### NATS Connection Issues
 - Verify NATS server is running and accessible
-- Check firewall rules (port 4222)
-- Try `demo.nats.io` for public demo server
+- Check firewall rules (port 4223)
 - Check DNS resolution if using hostname
 
 ### Build Issues
@@ -220,12 +139,12 @@ I (xxx) nats_test: ✅ Test 2 completed (no deadlock)
 ### Runtime Issues
 - Check ESP-IDF monitor for stack traces
 - Increase task stack sizes if seeing stack overflow
-- Enable verbose logging in espidf-nats
+- Enable verbose logging (`NATS_CONF_VERBOSE`)
 
 ## Component Structure
 
 ```
-nats-test-app/
+example/
 ├── CMakeLists.txt              # Main project CMakeLists
 ├── Makefile                    # Convenient make commands
 ├── sdkconfig.defaults          # Default configuration
@@ -233,7 +152,7 @@ nats-test-app/
 ├── README.md                   # This file
 ├── DOCKER.md                   # Docker setup guide
 ├── components/
-│   └── espidf-nats/           # Symlink to ../espidf-nats
+│   └── nats-esp32             # Symlink to the component, the repository root
 ├── docker/
 │   ├── config/                # NATS server configurations
 │   ├── certs/                 # TLS certificates (auto-generated)
@@ -245,18 +164,7 @@ nats-test-app/
 
 ## Testing Instructions
 
-### Test existing TCP functionality (regression test)
-```bash
-make nats-jetstream && make flash-monitor
-```
-
-The device does not create streams, consumers or buckets. Before flashing, create the ones the tests use (the `nats` CLI commands are at the top of `main/main.cpp`):
-
-```bash
-nats -s nats://localhost:4223 stream add TEST_STREAM --subjects "test.js.>" --storage memory --defaults
-nats -s nats://localhost:4223 consumer add TEST_STREAM test_consumer --pull --ack explicit --defaults
-nats -s nats://localhost:4223 kv add test_config --storage memory
-```
+The default tests are in [Quick Start](#quick-start-with-docker-recommended).
 
 ### Test WebSocket (ws://)
 1. Update `WEBSOCKET_SERVER_IP` in `main/main.cpp` to your server IP
@@ -267,8 +175,9 @@ make test-websocket
 ```
 
 ### Test Secure WebSocket (wss://)
-1. Generate certificates first:
+1. Add your computer's IP address under `[alt_names]` in `docker/scripts/generate-certs.sh`. Without it the certificate check fails. Then generate the certificates, deleting any old ones first:
 ```bash
+rm -f docker/certs/*.pem
 make certs-gen
 ```
 2. Copy CA certificate content from `docker/certs/ca-cert.pem` to `ws_ca_cert` in `main/main.cpp`
@@ -279,25 +188,11 @@ make certs-gen
 make test-websocket-tls
 ```
 
-## Next Steps
-
-After running these tests successfully:
-
-1. **Extend Tests**: Add your own test scenarios
-2. **TLS Testing**: Add TLS connection tests
-3. **JetStream**: Test JetStream publish with ACK
-4. **Headers**: Test NATS 2.0 headers (HPUB/HMSG)
-5. **Stress Testing**: Increase message volume and concurrent tasks
-6. **Reconnection**: Test disconnect/reconnect scenarios
-7. **WebSocket**: Test WebSocket transport (ws:// and wss://)
-
 ## Component Source
 
-The espidf-nats component source is at:
-- **GitHub**: https://github.com/daed/espidf-nats
-- **Local**: [../espidf-nats/](../espidf-nats/)
-- **Documentation**: [../espidf-nats/README.md](../espidf-nats/README.md)
+- **GitHub**: https://github.com/stone-age-io/nats-esp32
+- **Documentation**: [../README.md](../README.md)
 
 ## License
 
-This test application is MIT licensed, same as the espidf-nats component.
+This test application is MIT licensed, same as the nats-esp32 component.
